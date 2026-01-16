@@ -199,7 +199,7 @@ struct BlendSettings
 	EquipTrigger equipTrigger{ EquipTrigger::StateChange };  // When to start equip blend
 	float holsterBlendSpeed{ 2.5f };     // ~400ms to blend OUT when sheathing weapon
 	BlendType holsterBlendType{ BlendType::Sinusoidal };
-	HolsterTrigger holsterTrigger{ HolsterTrigger::StateChange }; // When to start holster blend
+	HolsterTrigger holsterTrigger{ HolsterTrigger::PitchOverrideStart }; // When to start holster blend
 	
 	// Sneak blend settings (transition between normal and sneaking offsets)
 	float sneakBlendSpeed{ 3.0f };       // Speed to blend between normal and sneak offsets
@@ -210,8 +210,14 @@ struct BlendSettings
 	BlendType jumpBlendType{ BlendType::Sinusoidal };
 	
 	// Sprint blend settings (transition to sprint offset while sprinting)
-	float sprintBlendSpeed{ 5.0f };      // Speed to blend into sprint offset
-	BlendType sprintBlendType{ BlendType::Sinusoidal };
+	float sprintBlendSpeed{ 5.0f };           // Legacy: Speed to blend into sprint offset (kept for migration)
+	BlendType sprintBlendType{ BlendType::Sinusoidal }; // Legacy: kept for migration
+	
+	// Sprint offset blend settings (separate in/out)
+	float sprintBlendInSpeed{ 5.0f };         // Speed to blend INTO sprint offset
+	float sprintBlendOutSpeed{ 5.0f };        // Speed to blend OUT of sprint offset (back to normal)
+	BlendType sprintBlendInType{ BlendType::Sinusoidal };  // Curve for blending into sprint offset
+	BlendType sprintBlendOutType{ BlendType::Sinusoidal }; // Curve for blending out of sprint offset
 	
 	// GPMA (Offset Movement Animation) blend settings
 	float gpmaBlendInSpeed{ 6.0f };      // Speed to blend out offsets when GPMA starts
@@ -245,10 +251,10 @@ struct BlendSettings
 		powerAttack.blendBackTrigger = BlendBackTrigger::None;  // Uses SBF automatically
 		powerAttack.blendBackEventDelay = 0.0f;
 		
-		// Block: faster blend in/out, use action end for regular blocking
+		// Block: faster blend in/out, use AttackStop during block for blend-back (parry/timed block)
 		block.blendInSpeed = 8.0f;
 		block.blendOutSpeed = 6.0f;
-		block.blendBackTrigger = BlendBackTrigger::None;  // Wait for blocking to end
+		block.blendBackTrigger = BlendBackTrigger::BlockAttackStop;  // Blend back when attackStop fires during blocking
 		block.blendBackEventDelay = 0.0f;
 		
 		// Shield Bash: separate action, uses bashStop event

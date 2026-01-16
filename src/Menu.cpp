@@ -65,8 +65,34 @@ namespace Menu
 		logger::info("Menu registered with SKSE Menu Framework");
 	}
 	
+	bool IsSKSEMenuFrameworkMenuOpen()
+	{
+		// Simple check: if menu was rendered within last 200ms, it's open
+		// This handles the async timing between Render() and game update hooks
+		auto now = std::chrono::steady_clock::now();
+		auto elapsed = std::chrono::duration<float>(now - State::lastRenderTime).count();
+		
+		// Consider menu open if rendered within last 200ms (accounts for low framerates)
+		return elapsed < 0.2f;
+	}
+	
 	void __stdcall Render()
 	{
+		// Mark that SKSE Menu Framework menu is being rendered this frame
+		// This is used by WeaponAdjust to disable the baseline transform fix
+		// and allow live adjustments while the menu is open
+		State::lastRenderTime = std::chrono::steady_clock::now();
+		State::menuCurrentlyOpen = true;
+		State::menuRenderedThisFrame.store(true);
+		
+		// Debug: Log first render to confirm menu is being called
+		static bool firstRender = true;
+		if (firstRender) {
+			logger::info("SKSE Menu Framework Render() called for first time");
+			RE::DebugNotification("FPWA Menu Render() active");
+			firstRender = false;
+		}
+		
 		// Initialize state from settings on first render
 		InitializeStateFromSettings();
 		
@@ -151,13 +177,14 @@ namespace Menu
 			}
 			
 			// Get offset based on whether we're editing a custom type or standard type
+			// Pass true for editing mode to create stance-specific entry instead of falling back to Neutral
 			WeaponOffset* offset = nullptr;
 			std::string typeName;
 			if (State::IsEditingCustomType()) {
-				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant);
+				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant, true);
 				typeName = State::selectedCustomTypeName;
 			} else {
-				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant);
+				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant, true);
 				typeName = WeaponAdjustManager::GetWeaponTypeDisplayName(State::selectedWeaponType);
 			}
 			const char* variantSuffix = "";
@@ -487,7 +514,7 @@ namespace Menu
 						}
 						ImGui::EndCombo();
 					}
-					tooltip = "When to start blending back (regular blocking):\n- None: Wait for blocking to end (recommended)\n- BlockStop: When blockStop event fires\n- AttackStop: When attackStop fires during block (parry/timed block)";
+					tooltip = "When to start blending back (regular blocking):\n- None: Wait for blocking to end\n- BlockStop: When blockStop event fires\n- AttackStop: When attackStop fires during block (recommended for parry/timed block)";
 				}
 				break;
 				
@@ -546,12 +573,13 @@ namespace Menu
 	{
 		auto* manager = WeaponAdjustManager::GetSingleton();
 		
+		// Pass true for editing mode to create stance-specific entry instead of falling back to Neutral
 		WeaponOffset* offset = nullptr;
 		if (State::currentEditMode == State::EditMode::WeaponType) {
 			if (State::IsEditingCustomType()) {
-				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant);
+				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant, true);
 			} else {
-				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant);
+				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant, true);
 			}
 		} else if (!State::currentSpecificWeaponID.empty()) {
 			offset = &manager->GetSpecificWeaponOffset(State::currentSpecificWeaponID, State::selectedStance, State::editingVariant);
@@ -818,23 +846,45 @@ namespace Menu
 		
 		ImGui::Separator();
 		
-		// Sprint blend settings
-		ImGui::Text("Sprint Blending:");
+		// Sprint offset blend settings
+		ImGui::Text("Sprint Offset Blending:");
 		if (ImGui::IsItemHovered()) {
-			ImGui::SetTooltip("Controls how offsets blend when sprinting");
+			ImGui::SetTooltip("Controls how weapon blends to/from the Sprint offset variant");
 		}
 		
-		changed |= ImGui::SliderFloat("Sprint Blend Speed##Sprint", &blend.sprintBlendSpeed, 0.5f, 15.0f, "%.1f");
+		// Blend IN (to sprint offset)
+		changed |= ImGui::SliderFloat("Blend In Speed##SprintIn", &blend.sprintBlendInSpeed, 0.5f, 15.0f, "%.1f");
 		if (ImGui::IsItemHovered()) {
-			ImGui::SetTooltip("Speed of blending into sprint offset when starting/stopping sprint");
+			ImGui::SetTooltip("Speed of blending INTO the sprint offset when sprint starts");
 		}
 		
-		if (ImGui::BeginCombo("Sprint Curve##SprintType", GetBlendTypeName(blend.sprintBlendType))) {
+		if (ImGui::BeginCombo("Blend In Curve##SprintInType", GetBlendTypeName(blend.sprintBlendInType))) {
 			for (int i = 0; i <= static_cast<int>(BlendType::Elastic); ++i) {
 				BlendType type = static_cast<BlendType>(i);
-				bool isSelected = (blend.sprintBlendType == type);
+				bool isSelected = (blend.sprintBlendInType == type);
 				if (ImGui::Selectable(GetBlendTypeName(type), isSelected)) {
-					blend.sprintBlendType = type;
+					blend.sprintBlendInType = type;
+					changed = true;
+				}
+				if (isSelected) {
+					ImGui::SetItemDefaultFocus();
+				}
+			}
+			ImGui::EndCombo();
+		}
+		
+		// Blend OUT (from sprint offset back to normal)
+		changed |= ImGui::SliderFloat("Blend Out Speed##SprintOut", &blend.sprintBlendOutSpeed, 0.5f, 15.0f, "%.1f");
+		if (ImGui::IsItemHovered()) {
+			ImGui::SetTooltip("Speed of blending OUT of the sprint offset back to normal when sprint ends");
+		}
+		
+		if (ImGui::BeginCombo("Blend Out Curve##SprintOutType", GetBlendTypeName(blend.sprintBlendOutType))) {
+			for (int i = 0; i <= static_cast<int>(BlendType::Elastic); ++i) {
+				BlendType type = static_cast<BlendType>(i);
+				bool isSelected = (blend.sprintBlendOutType == type);
+				if (ImGui::Selectable(GetBlendTypeName(type), isSelected)) {
+					blend.sprintBlendOutType = type;
 					changed = true;
 				}
 				if (isSelected) {
@@ -889,14 +939,15 @@ namespace Menu
 		auto* manager = WeaponAdjustManager::GetSingleton();
 		
 		// Get current offset for per-weapon toggles
+		// Pass true for editing mode to create stance-specific entry instead of falling back to Neutral
 		WeaponOffset* offset = nullptr;
 		std::string typeName;
 		if (State::currentEditMode == State::EditMode::WeaponType) {
 			if (State::IsEditingCustomType()) {
-				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant);
+				offset = &manager->GetCustomWeaponTypeOffset(State::selectedCustomTypeName, State::selectedStance, State::editingVariant, true);
 				typeName = State::selectedCustomTypeName;
 			} else {
-				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant);
+				offset = &manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant, true);
 				typeName = WeaponAdjustManager::GetWeaponTypeDisplayName(State::selectedWeaponType);
 			}
 		} else if (!State::currentSpecificWeaponID.empty()) {
@@ -1000,6 +1051,19 @@ namespace Menu
 		}
 		if (ImGui::IsItemHovered()) {
 			ImGui::SetTooltip("Shows current action and animation timing (elapsed/duration) in a corner overlay");
+		}
+		
+		// Debug logging toggle
+		ImGui::Spacing();
+		ImGui::Separator();
+		ImGui::Spacing();
+		if (ImGui::Checkbox("Enable Debug Logging", &settings->debugLogging)) {
+			settings->Save();
+		}
+		if (ImGui::IsItemHovered()) {
+			ImGui::SetTooltip("Enables detailed logging to Documents/My Games/Skyrim Special Edition/SKSE/FPWeaponAdjust.log\n"
+				"Logs animation events, blend states, action transitions, and other debug info.\n"
+				"Useful for troubleshooting blend timing issues.");
 		}
 	}
 	
@@ -1279,8 +1343,8 @@ namespace Menu
 				if (ImGui::Selectable(displayName.c_str(), isSelected)) {
 					State::selectedWeaponType = info.type;
 					State::selectedCustomTypeName.clear();  // Clear custom type
-					// Load the offset for this type when selected
-					manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant);
+					// Load the offset for this type when selected (editing mode = true)
+					manager->GetWeaponTypeOffset(State::selectedWeaponType, State::selectedStance, State::editingVariant, true);
 					// Save state for next session
 					SaveStateToSettings();
 				}
@@ -1315,8 +1379,8 @@ namespace Menu
 					
 					if (ImGui::Selectable(displayName.c_str(), isSelected)) {
 						State::selectedCustomTypeName = customName;
-						// Load the offset for this custom type when selected
-						manager->GetCustomWeaponTypeOffset(customName, State::selectedStance, State::editingVariant);
+						// Load the offset for this custom type when selected (editing mode = true)
+						manager->GetCustomWeaponTypeOffset(customName, State::selectedStance, State::editingVariant, true);
 						// Save state for next session
 						SaveStateToSettings();
 					}

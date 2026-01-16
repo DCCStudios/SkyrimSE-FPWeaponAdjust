@@ -16,7 +16,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows-static-md"
       },
       "environment": {
-        "VCToolsVersion": "14.43.34808"
+        "VCToolsVersion": "14.41.34120"
       }
     },
     {

@@ -2,6 +2,14 @@
 
 #include "Settings.h"
 
+// Debug logging macro - zero overhead when debug logging is disabled
+#define FPWA_DEBUG_LOG(fmt, ...) \
+	do { \
+		if (auto* s = Settings::GetSingleton(); s->debugLogging) [[unlikely]] { \
+			logger::info(fmt __VA_OPT__(,) __VA_ARGS__); \
+		} \
+	} while (false)
+
 // Weapon type names for display and file naming
 struct WeaponTypeInfo
 {
@@ -34,6 +42,7 @@ enum class AnimEventType : uint8_t
 	
 	// State Behavior Framework events
 	SBF_PowerAttackEndingSoon, // SBF_PowerAttackEndingSoon - fires ~0.5s before power attack ends
+	SBF_NormalAttackStart, // SBF_NormalAttackStart - normal attack initiated (before swing)
 	
 	// Block events
 	BlockStart,         // blockStartOut - block starts
@@ -66,6 +75,7 @@ enum class AnimEventType : uint8_t
 	BeginCastVoice,     // BeginCastVoice - shout starts
 	SpellFire,          // MRh_SpellFire_Event / MLh_SpellFire_Event
 	CastStop,           // CastStop - casting stops
+	InterruptCast,      // InterruptCast - casting/action interrupted (cancel detection)
 	
 	// Weapon equip events
 	WeaponDraw,         // weaponDraw - weapon draw complete
@@ -77,6 +87,7 @@ enum class AnimEventType : uint8_t
 	// Movement events
 	SprintStart,        // tailSprint - sprint starts
 	SprintStop,         // SprintStop - sprint stops
+	StartAnimatedCameraDelta, // StartAnimatedCameraDelta - camera enters sprint mode (sprint start)
 	EndAnimatedCameraDelta, // EndAnimatedCameraDelta - camera returns to normal (sprint end)
 	JumpUp,             // JumpUp - jump starts
 	JumpFall,           // JumpFall - falling
@@ -253,16 +264,26 @@ public:
 	// Register for animation events from player
 	void RegisterAnimationEvents();
 	
-	// Apply offsets to the first-person skeleton (called BEFORE FP Inertia)
+	// Calculate offsets and blend factors (called from Main Update Hook)
+	// This ONLY calculates - does not modify skeleton
+	void CalculateOffsets(float a_delta);
+	
+	// Apply the calculated transform to skeleton (called from UpdateFirstPerson Hook)
+	// This runs AFTER game animations, so modifications persist (frame-gen safe)
+	void ApplyDeferredTransform();
+	
+	// Legacy function - now calls CalculateOffsets for backwards compatibility
 	void ApplyOffsets(float a_delta);
 	
 	// Get/Set offset for weapon type (with optional stance and variant)
-	WeaponOffset& GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal);
+	// a_forEditing: if true, creates a new entry for the stance instead of falling back to Neutral
+	WeaponOffset& GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal, bool a_forEditing = false);
 	void SetWeaponTypeOffset(RE::WEAPON_TYPE a_type, const WeaponOffset& a_offset, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal);
 	bool HasWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal) const;
 	
 	// Get/Set offset for custom keyword-based weapon type (with optional stance and variant)
-	WeaponOffset& GetCustomWeaponTypeOffset(const std::string& a_customTypeName, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal);
+	// a_forEditing: if true, creates a new entry for the stance instead of falling back to Neutral
+	WeaponOffset& GetCustomWeaponTypeOffset(const std::string& a_customTypeName, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal, bool a_forEditing = false);
 	void SetCustomWeaponTypeOffset(const std::string& a_customTypeName, const WeaponOffset& a_offset, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal);
 	bool HasCustomWeaponTypeOffset(const std::string& a_customTypeName, Stance a_stance = Stance::Neutral, OffsetVariant a_variant = OffsetVariant::Normal) const;
 	
@@ -352,7 +373,7 @@ public:
 	const char* GetAnimEventName(AnimEventType a_type) const;
 	
 	// Get recent animation events for overlay display
-	const std::vector<RecentAnimEvent>& GetRecentEvents() const { return recentEvents; }
+	const std::deque<RecentAnimEvent>& GetRecentEvents() const { return recentEvents; }
 	float GetCurrentGameTime() const { return currentGameTime; }
 	
 	// Preset management
@@ -514,10 +535,15 @@ private:
 	bool wasJumping{ false };
 	
 	// Sprint blending state (transition to sprint offset while sprinting)
+	// Uses StartAnimatedCameraDelta/EndAnimatedCameraDelta events with IsSprinting() as fallback
 	float sprintBlendFactor{ 0.0f };         // 0 = not sprinting, 1 = sprinting
 	float sprintBlendProgress{ 0.0f };       // Raw progress for blend curve
-	bool isSprintingForOffset{ false };      // Named differently to avoid conflict with sprint action detection
+	bool isSprintingForOffset{ false };      // True when sprint offset should be active
 	bool wasSprintingForOffset{ false };
+	bool hasSprintOffsetConfigured{ false }; // True if a sprint offset variant is configured for current weapon
+	                                         // When true, sprint is NOT treated as an action (sprintBlendFactor handles it)
+	bool sprintOffsetEventActive{ false };   // Set by StartAnimatedCameraDelta, cleared by EndAnimatedCameraDelta
+	bool startAnimatedCameraDeltaReceived{ false }; // Whether StartAnimatedCameraDelta was received (sprint start)
 	
 	// Stance blending state (transition between stance offsets)
 	float stanceBlendFactor{ 1.0f };         // 0 = previous stance offset, 1 = current stance offset
@@ -546,6 +572,10 @@ private:
 	// Apply cached transform directly to skeleton (for pause stability)
 	void ApplyCachedTransform();
 	
+	// Apply transform with selective propagation (preserves spell/particle effects)
+	// This is frame-gen safe and spell-safe
+	void ApplyTransformWithSelectivePropagation(RE::NiNode* a_targetNode, RE::NiNode* a_fpNode);
+	
 	// Check if player is in an action that should blend out offsets
 	bool IsPlayerInAction(RE::PlayerCharacter* a_player, const BlendSettings& a_blend);
 	
@@ -572,11 +602,38 @@ private:
 	RE::EffectSetting* stanceHighEffect{ nullptr };   // Hawk Stance (0x806)
 	RE::EffectSetting* stanceMidEffect{ nullptr };    // Wolf Stance (0x805)
 	RE::EffectSetting* stanceLowEffect{ nullptr };    // Bear Stance (0x803)
+	
+	// Dynamic Weapon Movesets perks (detected at runtime after save load)
+	// FormIDs from "Stances - Dynamic Weapon Movesets SE.esp"
+	RE::BGSPerk* dwmHighPerk{ nullptr };   // High stance perk (0x42518)
+	RE::BGSPerk* dwmMidPerk{ nullptr };    // Mid stance perk (0x42519)
+	RE::BGSPerk* dwmLowPerk{ nullptr };    // Low stance perk (0x4251A)
+	
 	bool stancesInitialized{ false };
 	bool saveLoaded{ false };  // Only initialize stances after a save is loaded
+	bool cancelAttackSKSEInstalled{ false };  // Whether CancelAttackSKSE plugin is installed
 	
 	// Initialize Stances NG integration (call after save load)
 	void InitStancesNG();
+	
+	// Detect if CancelAttackSKSE plugin is installed
+	bool IsCancelAttackSKSEInstalled() const;
+	
+	// Baseline transform struct for absolute positioning (prevents accumulation during pause)
+	struct BaselineTransform
+	{
+		RE::NiPoint3 translate{};
+		RE::NiMatrix3 rotate{};
+		float scale{1.0f};
+		bool captured{false};
+	};
+	
+	BaselineTransform baselineTransform{};
+	bool skipBaselineCapture{false};  // Set to true when SKSE Menu Framework is open for live adjustments
+	
+	// Capture or reset the baseline transform
+	void CaptureBaselineTransform(RE::NiNode* a_targetNode);
+	void InvalidateBaselineTransform();
 	
 	// Animation event tracking
 	AnimEventType lastAnimEvent{ AnimEventType::None };
@@ -585,7 +642,7 @@ private:
 	bool animEventsRegistered{ false };
 	
 	// Recent events buffer for overlay display
-	std::vector<RecentAnimEvent> recentEvents;
+	std::deque<RecentAnimEvent> recentEvents;
 	
 	// Specific event tracking for precise action detection
 	bool attackEventActive{ false };      // Between weaponSwing and attackStop
@@ -623,6 +680,9 @@ private:
 	bool attackWinEndReceived{ false };   // Whether AttackWinEnd was received this attack
 	bool powerAttackEndingSoonReceived{ false }; // SBF_PowerAttackEndingSoon (State Behavior Framework)
 	bool currentAttackIsPowerAttack{ false }; // Whether current attack is a power attack
+	bool attackInitiated{ false };        // Whether SBF_NormalAttackStart was received (attack initiated before swing)
+	bool cancelSequenceActive{ false };   // Whether we're in a cancel sequence (InterruptCast while in action)
+	bool interruptCastReceived{ false };  // Whether InterruptCast was received
 	bool bowReleaseReceived{ false };     // Whether BowRelease/ArrowRelease was received
 	bool spellFireReceived{ false };      // Whether SpellFire was received
 	bool blockStopReceived{ false };      // Whether BlockStop was received

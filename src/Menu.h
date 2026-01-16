@@ -15,9 +15,25 @@ namespace Menu
 	// Main render callback for SKSE Menu Framework
 	void __stdcall Render();
 	
+	// Check if SKSE Menu Framework menu is currently open (no vanilla menus pausing)
+	// This is used by WeaponAdjust to skip the baseline transform fix when only the
+	// SKSE Menu Framework overlay is open (since it doesn't pause animations)
+	bool IsSKSEMenuFrameworkMenuOpen();
+	
 	// Internal state
 	namespace State
 	{
+		// Simple flag tracking if menu is currently being rendered
+		// Set to true at start of Render(), set to false when closed
+		inline volatile bool menuCurrentlyOpen{ false };
+		
+		// Timestamp of last render for timeout-based detection
+		inline std::chrono::steady_clock::time_point lastRenderTime{};
+		
+		// Legacy atomic flags (kept for compatibility)
+		inline std::atomic<bool> menuRenderedThisFrame{ false };
+		inline std::atomic<uint64_t> lastMenuRenderFrame{ 0 };
+		
 		// Current editing mode
 		enum class EditMode
 		{

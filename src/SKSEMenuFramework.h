@@ -5,7 +5,7 @@
 #include <locale>
 #include <string>
 
-static auto menuFramework = GetModuleHandle(L"SKSEMenuFramework");
+static auto menuFramework = GetModuleHandleW(L"SKSEMenuFramework");
 #define MENU_WINDOW SKSEMenuFramework::Model::WindowInterface*
 
 namespace SKSEMenuFramework {
@@ -11166,6 +11166,7 @@ namespace ImGui {
     }
 
 }
+
 
 
 

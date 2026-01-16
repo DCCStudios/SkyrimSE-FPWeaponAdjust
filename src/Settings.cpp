@@ -51,6 +51,10 @@ void to_json(json& j, const BlendSettings& b)
 		{"jumpBlendType", static_cast<int>(b.jumpBlendType)},
 		{"sprintBlendSpeed", b.sprintBlendSpeed},
 		{"sprintBlendType", static_cast<int>(b.sprintBlendType)},
+		{"sprintBlendInSpeed", b.sprintBlendInSpeed},
+		{"sprintBlendOutSpeed", b.sprintBlendOutSpeed},
+		{"sprintBlendInType", static_cast<int>(b.sprintBlendInType)},
+		{"sprintBlendOutType", static_cast<int>(b.sprintBlendOutType)},
 		{"gpmaBlendInSpeed", b.gpmaBlendInSpeed},
 		{"gpmaBlendOutSpeed", b.gpmaBlendOutSpeed},
 		{"gpmaBlendType", static_cast<int>(b.gpmaBlendType)},
@@ -73,6 +77,8 @@ bool BlendSettingsNeedsMigration(const json& j)
 	// Check for new fields added in recent updates
 	// Sprint blend settings
 	if (!j.contains("sprintBlendSpeed") || !j.contains("sprintBlendType")) return true;
+	if (!j.contains("sprintBlendInSpeed") || !j.contains("sprintBlendOutSpeed")) return true;
+	if (!j.contains("sprintBlendInType") || !j.contains("sprintBlendOutType")) return true;
 	
 	// GPMA blend settings
 	if (!j.contains("gpmaBlendInSpeed") || !j.contains("gpmaBlendOutSpeed") || !j.contains("gpmaBlendType")) return true;
@@ -152,6 +158,32 @@ void from_json(const json& j, BlendSettings& b)
 	// Sprint settings
 	if (j.contains("sprintBlendSpeed")) j.at("sprintBlendSpeed").get_to(b.sprintBlendSpeed);
 	if (j.contains("sprintBlendType")) b.sprintBlendType = static_cast<BlendType>(j.at("sprintBlendType").get<int>());
+	
+	// Sprint offset blend in/out settings
+	if (j.contains("sprintBlendInSpeed")) {
+		j.at("sprintBlendInSpeed").get_to(b.sprintBlendInSpeed);
+	} else if (j.contains("sprintBlendSpeed")) {
+		// Migrate from legacy single speed
+		b.sprintBlendInSpeed = b.sprintBlendSpeed;
+	}
+	if (j.contains("sprintBlendOutSpeed")) {
+		j.at("sprintBlendOutSpeed").get_to(b.sprintBlendOutSpeed);
+	} else if (j.contains("sprintBlendSpeed")) {
+		// Migrate from legacy single speed
+		b.sprintBlendOutSpeed = b.sprintBlendSpeed;
+	}
+	if (j.contains("sprintBlendInType")) {
+		b.sprintBlendInType = static_cast<BlendType>(j.at("sprintBlendInType").get<int>());
+	} else if (j.contains("sprintBlendType")) {
+		// Migrate from legacy single type
+		b.sprintBlendInType = b.sprintBlendType;
+	}
+	if (j.contains("sprintBlendOutType")) {
+		b.sprintBlendOutType = static_cast<BlendType>(j.at("sprintBlendOutType").get<int>());
+	} else if (j.contains("sprintBlendType")) {
+		// Migrate from legacy single type
+		b.sprintBlendOutType = b.sprintBlendType;
+	}
 	
 	// GPMA settings
 	if (j.contains("gpmaBlendInSpeed")) j.at("gpmaBlendInSpeed").get_to(b.gpmaBlendInSpeed);
@@ -283,17 +315,26 @@ void Settings::Load()
 	// Stances support
 	enableStanceSupport = ini.GetBoolValue("Stances", "bEnableStanceSupport", true);
 	
-	// Check for Stances NG installation
-	stancesNGInstalled = std::filesystem::exists("Data/SKSE/Plugins/StancesNG.dll");
-	if (stancesNGInstalled) {
+	// Check for stance mod installation
+	// Stances NG uses a DLL, Dynamic Weapon Movesets uses ESP files
+	bool hasStancesNGDll = std::filesystem::exists("Data/SKSE/Plugins/StancesNG.dll");
+	bool hasDWMEsp = std::filesystem::exists("Data/Stances - Dynamic Weapon Movesets SE.esp");
+	
+	// Treat stances as installed if either mod is present (actual form lookup happens at runtime)
+	stancesNGInstalled = hasStancesNGDll || hasDWMEsp;
+	
+	if (hasStancesNGDll) {
 		logger::info("Stances NG detected - stance-specific offsets enabled");
+	}
+	if (hasDWMEsp) {
+		logger::info("Dynamic Weapon Movesets detected - stance-specific offsets enabled");
 	}
 	
 	logger::info("Settings loaded:");
 	logger::info("  Enabled: {}", enabled);
 	logger::info("  Toggle Key: {}", toggleKey);
 	logger::info("  Preset Folder: {}", presetFolder);
-	logger::info("  Stances NG: {} (enabled: {})", stancesNGInstalled, enableStanceSupport);
+	logger::info("  Stance mod installed: {} (enabled: {})", stancesNGInstalled, enableStanceSupport);
 }
 
 void Settings::Save()

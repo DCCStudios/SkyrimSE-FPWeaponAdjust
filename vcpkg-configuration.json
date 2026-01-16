@@ -3,16 +3,15 @@
     "kind": "git",
     "repository": "https://github.com/microsoft/vcpkg.git",
     "baseline": "9984495d199a6ce606ef2249a8514c752b37d6f8"
-  }
+  },
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://gitlab.com/colorglass/vcpkg-colorglass",
+      "baseline": "6fb127f7d425ae3cf3fab0f79005d907c885c0d8",
+      "packages": [
+        "commonlibsse-ng"
+      ]
+    }
+  ]
 }
-
-
-
-
-
-
-
-
-
-
-

@@ -1,14 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "fp-weapon-adjust",
-  "version-semver": "1.0.0",
+  "version-semver": "1.1.0",
   "description": "SKSE plugin for in-game first-person weapon position adjustments using SKSE Menu Framework",
   "dependencies": [
+    "commonlibsse-ng",
     "spdlog",
     "simpleini",
     "nlohmann-json",
     "rapidcsv"
-  ],
-  "builtin-baseline": "9984495d199a6ce606ef2249a8514c752b37d6f8"
+  ]
 }
-

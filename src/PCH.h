@@ -10,6 +10,7 @@
 #include <SimpleIni.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <shared_mutex>
@@ -19,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
+#include <deque>
 #include <optional>
 
 #define DLLEXPORT __declspec(dllexport)

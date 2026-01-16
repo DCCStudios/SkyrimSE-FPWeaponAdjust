@@ -1,4 +1,6 @@
 #include "WeaponAdjust.h"
+#include "Menu.h"
+#include <windows.h>
 
 namespace
 {
@@ -62,6 +64,7 @@ namespace AnimEvents
 		
 		// State Behavior Framework events
 		{ "SBF_PowerAttackEndingSoon", AnimEventType::SBF_PowerAttackEndingSoon },
+		{ "SBF_NormalAttackStart", AnimEventType::SBF_NormalAttackStart },
 		
 		// Block events
 		{ "blockStartOut", AnimEventType::BlockStart },
@@ -108,6 +111,7 @@ namespace AnimEvents
 		// Movement events
 		{ "tailSprint", AnimEventType::SprintStart },
 		{ "SprintStop", AnimEventType::SprintStop },
+		{ "StartAnimatedCameraDelta", AnimEventType::StartAnimatedCameraDelta },
 		{ "EndAnimatedCameraDelta", AnimEventType::EndAnimatedCameraDelta },
 		{ "JumpUp", AnimEventType::JumpUp },
 		{ "JumpFall", AnimEventType::JumpFall },
@@ -121,6 +125,9 @@ namespace AnimEvents
 		// GPMA (Offset Movement Animation) events
 		{ "OffsetGPMA", AnimEventType::OffsetGPMA },
 		{ "OffsetGPMAStop", AnimEventType::OffsetGPMAStop },
+		
+		// Action interrupt events
+		{ "InterruptCast", AnimEventType::InterruptCast },
 	};
 	
 	static constexpr size_t g_numMappings = sizeof(g_eventMappings) / sizeof(g_eventMappings[0]);
@@ -178,9 +185,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 	lastAnimEvent = a_type;
 	lastAnimEventTime = currentGameTime;
 	
-	if (settings->debugLogging) {
-		logger::info("AnimEvent: {}", GetAnimEventName(a_type));
-	}
+	FPWA_DEBUG_LOG("AnimEvent: {}", GetAnimEventName(a_type));
 	
 	switch (a_type) {
 	// Attack events - all these start an attack and should trigger blend-out
@@ -189,6 +194,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 	case AnimEventType::AttackStart:
 	case AnimEventType::AttackStartLeft:
 		attackEventActive = true;
+		attackInitiated = false;  // Clear initiated flag when attack actually starts
 		attackEventStartTime = currentGameTime;
 		attackWinStartReceived = false;  // Reset for new attack
 		attackWinEndReceived = false;
@@ -200,8 +206,16 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		attackEventDuration = 0.6f;  // Default estimate
 		break;
 		
+	case AnimEventType::SBF_NormalAttackStart:
+		// SBF_NormalAttackStart fires at the very start of an attack (before weaponSwing)
+		// Track this so we can detect early attack cancels (cancel before swing)
+		attackInitiated = true;
+		FPWA_DEBUG_LOG("SBF_NormalAttackStart: attack initiated (before swing)");
+		break;
+		
 	case AnimEventType::AttackPowerStart:
 		attackEventActive = true;
+		attackInitiated = false;  // Clear initiated flag when attack actually starts
 		attackEventStartTime = currentGameTime;
 		attackWinStartReceived = false;  // Reset for new attack
 		attackWinEndReceived = false;
@@ -211,9 +225,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		recoilAttackStopReceived = false;
 		blendBackTriggered = false;
 		attackEventDuration = 1.0f;  // Power attacks are longer
-		if (settings->debugLogging) {
-			logger::info("Power attack started - will use SBF_PowerAttackEndingSoon for blend-back");
-		}
+		FPWA_DEBUG_LOG("Power attack started - will use SBF_PowerAttackEndingSoon for blend-back");
 		break;
 		
 	case AnimEventType::AttackWinStart:
@@ -221,10 +233,8 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		// AttackWinStart/Left signals the attack has connected/hit
 		attackWinStartReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("{} received - may trigger blend-back", 
+		FPWA_DEBUG_LOG("{} received - may trigger blend-back", 
 				a_type == AnimEventType::AttackWinStart ? "AttackWinStart" : "AttackWinStartLeft");
-		}
 		break;
 		
 	case AnimEventType::AttackWinEnd:
@@ -232,10 +242,8 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		// AttackWinEnd/Left signals the attack recovery window is ending
 		attackWinEndReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("{} received - may trigger blend-back",
+		FPWA_DEBUG_LOG("{} received - may trigger blend-back",
 				a_type == AnimEventType::AttackWinEnd ? "AttackWinEnd" : "AttackWinEndLeft");
-		}
 		break;
 		
 	case AnimEventType::SBF_PowerAttackEndingSoon:
@@ -243,30 +251,42 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		// Only for power attacks - provides early blend-back trigger
 		powerAttackEndingSoonReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("SBF_PowerAttackEndingSoon received - power attack blend-back triggered");
-		}
+		FPWA_DEBUG_LOG("SBF_PowerAttackEndingSoon received - power attack blend-back triggered");
 		break;
 		
-	case AnimEventType::AttackStop:
+		case AnimEventType::AttackStop:
 	case AnimEventType::PowerAttackStop:
 		{
 			bool wasInAttack = attackEventActive;
 			attackEventActive = false;
+			attackInitiated = false;  // Clear initiated flag
 			
 			// Check if this is a RECOIL: attackStop fired BEFORE we received the expected trigger event
 			// Recoil occurs when attack is interrupted (hitting shield, wall, etc.)
 			bool isRecoil = wasInAttack && !attackWinStartReceived && !attackWinEndReceived && !powerAttackEndingSoonReceived;
 			
-			if (isRecoil) {
+			// Check if this is a CancelAttackSKSE cancel sequence
+			// CancelAttackSKSE calls NotifyAnimationGraph("attackStop") when canceling, which fires this event
+			// Pattern: attackStop fires while we were attacking but haven't received normal trigger events
+			// AND either CancelAttackSKSE is installed OR player is still attacking (frame delay)
+			bool isCancelAttackSKSECancel = false;
+			if (wasInAttack && !attackWinStartReceived && !attackWinEndReceived && !powerAttackEndingSoonReceived) {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				if (player && (IsCancelAttackSKSEInstalled() || player->IsAttacking())) {
+					// This is likely a CancelAttackSKSE cancel - set cancel sequence flag
+					isCancelAttackSKSECancel = true;
+					cancelSequenceActive = true;
+					FPWA_DEBUG_LOG("CANCELATTACKSKSE CANCEL detected: attackStop fired during attack without trigger events");
+				}
+			}
+			
+			if (isRecoil && !isCancelAttackSKSECancel) {
 				// Early attackStop = recoil - trigger blend-back immediately with recoil settings
 				recoilEventActive = true;  // Mark as recoil for action config selection
 				recoilAttackStopReceived = true;  // Trigger blend-back
 				blendBackTriggerTime = currentGameTime;
-				if (settings->debugLogging) {
-					logger::info("RECOIL detected: attackStop fired before trigger event - immediate blend-back");
-				}
-			} else {
+				FPWA_DEBUG_LOG("RECOIL detected: attackStop fired before trigger event - immediate blend-back");
+			} else if (!isRecoil && !isCancelAttackSKSECancel) {
 				// Normal attack end - blend-back if no trigger was received
 				if (!attackWinStartReceived && !attackWinEndReceived && !powerAttackEndingSoonReceived) {
 					blendBackTriggerTime = currentGameTime;
@@ -275,13 +295,33 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 			
 			// AttackStop can also fire during blocking (parry/timed block)
 			// Must set blendBackTriggered = true so SBF_ReadyStart doesn't undo this
-			if (blockEventActive) {
+			// Check BOTH blockEventActive (from blockStartOut event) AND native IsBlocking()
+			// Some animation setups don't fire blockStartOut, so we need the fallback
+			//
+			// IMPORTANT: If cancelSequenceActive is set, this attackStop is part of a 
+			// cancel sequence (attack canceled into block), NOT a real parry/timed block.
+			// In that case, do NOT trigger blend-back - let the block blend out normally.
+			bool isCurrentlyBlocking = blockEventActive;
+			bool nativeBlocking = false;
+			if (!isCurrentlyBlocking) {
+				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+					nativeBlocking = player->IsBlocking();
+					isCurrentlyBlocking = nativeBlocking;
+				}
+			}
+			FPWA_DEBUG_LOG("ATTACKSTOP BLOCK CHECK: blockEventActive={}, nativeBlocking={}, isCurrentlyBlocking={}, cancelSequenceActive={}, progress={:.3f}, factor={:.3f}",
+					blockEventActive, nativeBlocking, isCurrentlyBlocking, cancelSequenceActive, actionBlendProgress, actionBlendFactor);
+			// Only trigger blend-back if this is a real parry (not a cancel sequence)
+			if (isCurrentlyBlocking && !cancelSequenceActive) {
 				blockAttackStopReceived = true;
 				blendBackTriggered = true;  // Immediate blend-back, survives state clears
 				blendBackTriggerTime = currentGameTime;
-				if (settings->debugLogging) {
-					logger::info("AttackStop during block - parry/timed block, immediate blend-back");
-				}
+				FPWA_DEBUG_LOG("ATTACKSTOP DURING BLOCK: blockAttackStopReceived=true, blendBackTriggered=true - immediate blend-back (parry detected)");
+			} else if (isCurrentlyBlocking && cancelSequenceActive) {
+				// This is part of a cancel sequence - clear the flags now that we've processed it
+				cancelSequenceActive = false;
+				interruptCastReceived = false;
+				FPWA_DEBUG_LOG("ATTACKSTOP DURING BLOCK: cancelSequenceActive=true, ignoring (cancel sequence, not parry)");
 			}
 		}
 		break;
@@ -293,10 +333,8 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		bashEventActive = true;
 		bashStopReceived = false;
 		blendBackTriggered = false;
-		if (settings->debugLogging) {
-			logger::info("{} received - shield bash action started", 
+		FPWA_DEBUG_LOG("{} received - shield bash action started", 
 				a_type == AnimEventType::SBF_BashStart ? "SBF_BashStart" : "BashAttack");
-		}
 		break;
 		
 	case AnimEventType::BashStop:
@@ -305,10 +343,8 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		bashEventActive = false;
 		bashStopReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("{} received - shield bash blend-back triggered",
+		FPWA_DEBUG_LOG("{} received - shield bash blend-back triggered",
 				a_type == AnimEventType::BashExit ? "bashExit" : "bashStop");
-		}
 		break;
 		
 	// Recoil events (Precision mod) - optional, early attackStop detection is primary
@@ -319,38 +355,88 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		recoilEventActive = true;
 		recoilAttackStopReceived = true;  // Trigger blend-back immediately
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			const char* eventName = a_type == AnimEventType::RecoilStart ? "recoilStart" :
-			                        (a_type == AnimEventType::RecoilLargeStart ? "recoilLargeStart" : "Collision_Recoil");
-			logger::info("{} received - Precision recoil, immediate blend-back", eventName);
-		}
+		FPWA_DEBUG_LOG("{} received - Precision recoil, immediate blend-back", 
+			a_type == AnimEventType::RecoilStart ? "recoilStart" :
+			(a_type == AnimEventType::RecoilLargeStart ? "recoilLargeStart" : "Collision_Recoil"));
 		break;
 		
 	case AnimEventType::CollisionRecoilStop:
 		// Recoil cancelled by player movement - clear recoil state
 		recoilEventActive = false;
-		if (settings->debugLogging) {
-			logger::info("Collision_RecoilStop received - recoil state cleared");
+		FPWA_DEBUG_LOG("Collision_RecoilStop received - recoil state cleared");
+		break;
+		
+		// Block events
+	case AnimEventType::BlockStart:
+		{
+			// Track if we're canceling another action into block
+			// cancelSequenceActive can be set by:
+			// 1. InterruptCast event (when action is canceled)
+			// 2. CancelAttackSKSE detection in attackStop handler (when CancelAttackSKSE cancels an attack)
+			bool wasCancelingAttack = attackEventActive;
+			bool wasAttackInitiated = attackInitiated;  // Early cancel (before swing)
+			bool wasCancelingBow = bowDrawEventActive;
+			bool wasCancelingMagic = castEventActive;
+			bool hadCancelSequence = cancelSequenceActive;
+			bool wasCanceling = wasCancelingAttack || wasAttackInitiated || wasCancelingBow || wasCancelingMagic || hadCancelSequence;
+			
+			// Clear ALL action states when block starts - this handles cancel-into-block from any action
+			// Stop events might not fire when canceling, so we need to explicitly end action states
+			attackEventActive = false;
+			attackInitiated = false;
+			currentAttackIsPowerAttack = false;
+			recoilEventActive = false;
+			bowDrawEventActive = false;
+			castEventActive = false;
+			// NOTE: Keep cancelSequenceActive set! It will be used by attackStop to know
+			// this is part of the cancel sequence and should NOT trigger blend-back.
+			// It gets cleared after the cancel sequence attackStop is processed.
+			
+			// Set block state
+			blockEventActive = true;
+			blockStopReceived = false;
+			blockAttackStopReceived = false;  // Reset parry flag for new block
+			bashStopReceived = false;  // Reset for new block
+			blockStopCooldown = 0.0f;  // Reset cooldown when starting new block
+			
+			// Reset blend-back trigger so we blend OUT properly (toward vanilla block pose)
+			// This ensures the offset blends out whether blocking from idle or canceling another action
+			blendBackTriggered = false;
+			
+			// If we were canceling from another action, reset blend state
+			// This ensures we start the block blend-out from full offset, not from wherever the 
+			// previous action's blend was. This prevents the offset from "blending back" during block.
+			if (wasCanceling) {
+				// Reset blend trigger flags from the previous action
+				attackWinStartReceived = false;
+				attackWinEndReceived = false;
+				powerAttackEndingSoonReceived = false;
+				bowReleaseReceived = false;
+				spellFireReceived = false;
+				
+				// Reset blend progress to 0 (full offset) so block blends OUT cleanly
+				actionBlendProgress = 0.0f;
+				actionBlendFactor = 1.0f;
+			}
+			
+			FPWA_DEBUG_LOG("BLOCK START: blockEventActive=true, canceledAction={} (atk={}, atkInit={}, bow={}, magic={}, cancelSeq={}), progress={:.3f}, factor={:.3f}", 
+					wasCanceling, wasCancelingAttack, wasAttackInitiated, wasCancelingBow, wasCancelingMagic, hadCancelSequence, actionBlendProgress, actionBlendFactor);
 		}
 		break;
 		
-	// Block events
-	case AnimEventType::BlockStart:
-		blockEventActive = true;
-		blockStopReceived = false;
-		blockAttackStopReceived = false;  // Reset parry flag for new block
-		bashStopReceived = false;  // Reset for new block
-		blockStopCooldown = 0.0f;  // Reset cooldown when starting new block
-		break;
-		
 	case AnimEventType::BlockStop:
+		FPWA_DEBUG_LOG("BLOCK STOP: BEFORE - blockEventActive={}, blockAttackStopReceived={}, cancelSequenceActive={}, progress={:.3f}, factor={:.3f}",
+				blockEventActive, blockAttackStopReceived, cancelSequenceActive, actionBlendProgress, actionBlendFactor);
 		blockEventActive = false;
 		blockStopReceived = true;
 		blockStopCooldown = STOP_EVENT_COOLDOWN;  // Prevent fallback from re-triggering
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("BlockStop received - blend-back triggered, cooldown started");
-		}
+		
+		// Clear cancel sequence flags as safety measure (in case attackStop didn't fire)
+		cancelSequenceActive = false;
+		interruptCastReceived = false;
+		
+		FPWA_DEBUG_LOG("BLOCK STOP: AFTER - blockEventActive=false, blend-back trigger time set, cooldown started, cancel flags cleared");
 		break;
 		
 	// Bow events
@@ -365,9 +451,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 	case AnimEventType::ArrowRelease:
 		bowReleaseReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("BowRelease received - may trigger blend-back");
-		}
+		FPWA_DEBUG_LOG("BowRelease received - may trigger blend-back");
 		break;
 		
 	case AnimEventType::BowEnd:
@@ -387,9 +471,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 	case AnimEventType::SpellFire:
 		spellFireReceived = true;
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("SpellFire received - may trigger blend-back");
-		}
+		FPWA_DEBUG_LOG("SpellFire received - may trigger blend-back");
 		break;
 		
 	case AnimEventType::CastStop:
@@ -409,20 +491,26 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		sprintStopReceived = true;
 		sprintStopCooldown = STOP_EVENT_COOLDOWN;  // Prevent fallback from re-triggering
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("SprintStop received - blend-back triggered, cooldown started");
-		}
+		FPWA_DEBUG_LOG("SprintStop received - blend-back triggered, cooldown started");
+		break;
+		
+	case AnimEventType::StartAnimatedCameraDelta:
+		// Sprint offset blend-in trigger - fires when camera enters sprint mode
+		startAnimatedCameraDeltaReceived = true;
+		sprintOffsetEventActive = true;
+		endAnimatedCameraDeltaReceived = false;  // Reset end flag
+		FPWA_DEBUG_LOG("StartAnimatedCameraDelta received - sprint offset blend-in triggered");
 		break;
 		
 	case AnimEventType::EndAnimatedCameraDelta:
-		// Primary sprint end trigger - fires when camera returns to normal after sprint
+		// Sprint offset blend-out trigger - fires when camera returns to normal after sprint
 		endAnimatedCameraDeltaReceived = true;
+		sprintOffsetEventActive = false;  // Clear sprint offset event state
 		sprintEventActive = false;
 		sprintStopCooldown = STOP_EVENT_COOLDOWN;  // Prevent fallback from re-triggering
+		startAnimatedCameraDeltaReceived = false;  // Reset start flag
 		blendBackTriggerTime = currentGameTime;
-		if (settings->debugLogging) {
-			logger::info("EndAnimatedCameraDelta received - sprint blend-back triggered");
-		}
+		FPWA_DEBUG_LOG("EndAnimatedCameraDelta received - sprint offset blend-out triggered");
 		break;
 		
 	// Weapon draw/sheathe events (for event-based equip detection)
@@ -433,17 +521,13 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		sheatheEventActive = false;
 		pitchOverrideReceived = false;
 		unequipOutReceived = false;
-		if (settings->debugLogging) {
-			logger::info("BeginWeaponDraw received - draw animation starting");
-		}
+		FPWA_DEBUG_LOG("BeginWeaponDraw received - draw animation starting");
 		break;
 		
 	case AnimEventType::WeaponDraw:
 		drawEventActive = false;
 		drawCompleteReceived = true;
-		if (settings->debugLogging) {
-			logger::info("WeaponDraw received - draw animation complete");
-		}
+		FPWA_DEBUG_LOG("WeaponDraw received - draw animation complete");
 		break;
 		
 	case AnimEventType::PitchOverrideStart:
@@ -451,9 +535,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		// Clear draw flags when starting sheathe
 		drawEventActive = false;
 		drawCompleteReceived = false;
-		if (settings->debugLogging) {
-			logger::info("PitchOverrideStart received - early sheathe event");
-		}
+		FPWA_DEBUG_LOG("PitchOverrideStart received - early sheathe event");
 		break;
 		
 	case AnimEventType::WeaponSheathe:
@@ -461,16 +543,12 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		// Clear draw flags
 		drawEventActive = false;
 		drawCompleteReceived = false;
-		if (settings->debugLogging) {
-			logger::info("WeaponSheathe received - sheathe animation");
-		}
+		FPWA_DEBUG_LOG("WeaponSheathe received - sheathe animation");
 		break;
 		
 	case AnimEventType::UnequipOut:
 		unequipOutReceived = true;
-		if (settings->debugLogging) {
-			logger::info("Unequip_Out received - unequip event");
-		}
+		FPWA_DEBUG_LOG("Unequip_Out received - unequip event");
 		break;
 		
 	// Combat idle often signals end of various actions
@@ -481,15 +559,18 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		
 	// SBF_ReadyStart - player returned to ready/idle state, clear action ACTIVE flags
 	// BUT preserve "Received" flags - they indicate blend-back triggers that need to complete
+	// NOTE: Do NOT clear blockEventActive here! SBF_ReadyStart fires at the same time as
+	// attackStop, and if we clear blockEventActive before attackStop processes, we can't
+	// detect that attackStop fired during blocking. Let BlockStop clear it instead.
 	case AnimEventType::SBF_ReadyStart:
-		if (settings->debugLogging) {
-			logger::info("SBF_ReadyStart received - clearing active action states (preserving triggers)");
-		}
+		FPWA_DEBUG_LOG("SBF_ReadyStart received - clearing active action states (preserving triggers, keeping block state)");
 		// Clear action ACTIVE flags (action is no longer happening)
+		// EXCEPT blockEventActive - let BlockStop handle that to avoid race condition with attackStop
 		attackEventActive = false;
+		attackInitiated = false;
 		currentAttackIsPowerAttack = false;
 		recoilEventActive = false;
-		blockEventActive = false;
+		// blockEventActive = false;  // DON'T clear - attackStop needs this to detect parry/timed block
 		bashEventActive = false;
 		bowDrawEventActive = false;
 		castEventActive = false;
@@ -500,9 +581,7 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		if (gpmaActive) {
 			gpmaActive = false;
 			gpmaBlendingBack = true;
-			if (settings->debugLogging) {
-				logger::info("GPMA: SBF_ReadyStart triggered blend-back");
-			}
+			FPWA_DEBUG_LOG("GPMA: SBF_ReadyStart triggered blend-back");
 		}
 		
 		// DO NOT clear "Received" trigger flags here!
@@ -517,15 +596,60 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 	// GPMA (Offset Movement Animation) events - logged for debugging
 	// Actual GPMA detection uses bOffsetGPMA variable polling
 	case AnimEventType::OffsetGPMA:
-		if (settings->debugLogging) {
-			logger::info("GPMA: OffsetGPMA event received (polling={}, active={}, blendingBack={})", 
+		FPWA_DEBUG_LOG("GPMA: OffsetGPMA event received (polling={}, active={}, blendingBack={})", 
 				gpmaPolling, gpmaActive, gpmaBlendingBack);
-		}
 		break;
 		
 	case AnimEventType::OffsetGPMAStop:
-		if (settings->debugLogging) {
-			logger::info("GPMA: OffsetGPMAStop event received");
+		FPWA_DEBUG_LOG("GPMA: OffsetGPMAStop event received");
+		break;
+		
+	// InterruptCast - fires when an action is interrupted (e.g., attack canceled into block)
+	// This fires BEFORE the new action's start event, allowing us to prepare for clean transition
+	// NOTE: This ALSO fires during normal blocking (without canceling), so we need to check
+	// if we were actually in an action before considering this a "cancel sequence"
+	case AnimEventType::InterruptCast:
+		{
+			interruptCastReceived = true;
+			
+			// Check if we were actually in an action that's being canceled
+			// If so, this is a REAL cancel sequence (attack->block, bow->block, etc.)
+			// If not, this is just a normal block (InterruptCast fires but no action to cancel)
+			bool hadAttack = attackEventActive;
+			bool hadAttackInitiated = attackInitiated;  // SBF_NormalAttackStart fired but swing hasn't
+			bool hadBow = bowDrawEventActive;
+			bool hadMagic = castEventActive;
+			bool wasInAction = hadAttack || hadAttackInitiated || hadBow || hadMagic;
+			
+			if (wasInAction) {
+				// This is a REAL cancel sequence - set the flag
+				cancelSequenceActive = true;
+				
+				// Clear action states so they don't interfere with the incoming action
+				attackEventActive = false;
+				attackInitiated = false;
+				currentAttackIsPowerAttack = false;
+				bowDrawEventActive = false;
+				castEventActive = false;
+				
+				// Reset blend-back state so the new action starts fresh
+				blendBackTriggered = false;
+				attackWinStartReceived = false;
+				attackWinEndReceived = false;
+				powerAttackEndingSoonReceived = false;
+				bowReleaseReceived = false;
+				spellFireReceived = false;
+				
+				// Reset blend progress to 0 so the new action blends out cleanly from full offset
+				actionBlendProgress = 0.0f;
+				actionBlendFactor = 1.0f;
+				
+				FPWA_DEBUG_LOG("INTERRUPT CAST: CANCEL SEQUENCE DETECTED (atk={}, atkInitiated={}, bow={}, magic={}), reset blend to 0.0/1.0 for clean transition",
+						hadAttack, hadAttackInitiated, hadBow, hadMagic);
+			} else {
+				// Not a cancel sequence - just normal block with InterruptCast event
+				FPWA_DEBUG_LOG("INTERRUPT CAST: No active action, not a cancel sequence (normal block)");
+			}
 		}
 		break;
 		
@@ -549,7 +673,8 @@ RE::BSEventNotifyControl WeaponAdjustManager::ProcessEvent(const RE::BSAnimation
 		evt.timestamp = currentGameTime;
 		
 		// Add to front and limit size
-		recentEvents.insert(recentEvents.begin(), evt);
+		// PERFORMANCE: push_front is O(1) for deque vs O(n) for vector insert
+		recentEvents.push_front(evt);
 		if (recentEvents.size() > MAX_OVERLAY_EVENTS) {
 			recentEvents.pop_back();
 		}
@@ -602,9 +727,7 @@ RE::BSEventNotifyControl WeaponAdjustManager::ProcessEvent(RE::InputEvent* const
 				gpmaPollTimer = 0.0f;
 				
 				auto* settings = Settings::GetSingleton();
-				if (settings->debugLogging) {
-					logger::info("Activate key pressed - polling bOffsetGPMA for {}s", GPMA_POLL_WINDOW);
-				}
+				FPWA_DEBUG_LOG("Activate key pressed - polling bOffsetGPMA for {}s", GPMA_POLL_WINDOW);
 			}
 		}
 	}
@@ -679,32 +802,36 @@ void WeaponAdjustManager::InitStancesNG()
 		return;
 	}
 	
-	// If already initialized and effects found, don't re-init
-	if (stancesInitialized && (stanceHighEffect || stanceMidEffect || stanceLowEffect)) {
+	// If already initialized and any stance forms found, don't re-init
+	bool hasStancesNG = stanceHighEffect || stanceMidEffect || stanceLowEffect;
+	bool hasDWM = dwmHighPerk || dwmMidPerk || dwmLowPerk;
+	if (stancesInitialized && (hasStancesNG || hasDWM)) {
 		return;
 	}
 	
-	// Look up Stances NG magic effects by FormID from StancesNG.esp
+	auto* dataHandler = RE::TESDataHandler::GetSingleton();
+	if (!dataHandler) {
+		logger::error("TESDataHandler not available for stance mod lookup");
+		return;
+	}
+	
+	// ========================
+	// Stances NG detection (magic effects)
+	// ========================
 	// According to mod documentation:
 	// - Bear Stance (Low): FormID 0x803
 	// - Wolf Stance (Mid): FormID 0x805  
 	// - Hawk Stance (High): FormID 0x806
 	
-	auto* dataHandler = RE::TESDataHandler::GetSingleton();
-	if (!dataHandler) {
-		logger::error("TESDataHandler not available for Stances NG lookup");
-		return;
-	}
-	
 	constexpr RE::FormID kBearStanceFormID = 0x803;  // High (swapped)
 	constexpr RE::FormID kWolfStanceFormID = 0x805;  // Mid
 	constexpr RE::FormID kHawkStanceFormID = 0x806;  // Low (swapped)
-	constexpr const char* kPluginName = "StancesNG.esp";
+	constexpr const char* kStancesNGPlugin = "StancesNG.esp";
 	
 	// Look up magic effects by FormID (High/Low swapped based on user testing)
-	auto* highForm = dataHandler->LookupForm(kBearStanceFormID, kPluginName);  // Bear = High
-	auto* midForm = dataHandler->LookupForm(kWolfStanceFormID, kPluginName);
-	auto* lowForm = dataHandler->LookupForm(kHawkStanceFormID, kPluginName);   // Hawk = Low
+	auto* highForm = dataHandler->LookupForm(kBearStanceFormID, kStancesNGPlugin);  // Bear = High
+	auto* midForm = dataHandler->LookupForm(kWolfStanceFormID, kStancesNGPlugin);
+	auto* lowForm = dataHandler->LookupForm(kHawkStanceFormID, kStancesNGPlugin);   // Hawk = Low
 	
 	// Cast to EffectSetting (magic effect)
 	if (highForm) {
@@ -717,10 +844,38 @@ void WeaponAdjustManager::InitStancesNG()
 		stanceLowEffect = lowForm->As<RE::EffectSetting>();
 	}
 	
+	// ========================
+	// Dynamic Weapon Movesets detection (perks)
+	// ========================
+	// FormIDs from "Stances - Dynamic Weapon Movesets SE.esp":
+	// - High Stance: 0x42518
+	// - Mid Stance: 0x42519
+	// - Low Stance: 0x4251A
+	
+	constexpr RE::FormID kDWMHighPerkFormID = 0x42518;
+	constexpr RE::FormID kDWMMidPerkFormID = 0x42519;
+	constexpr RE::FormID kDWMLowPerkFormID = 0x4251A;
+	constexpr const char* kDWMPlugin = "Stances - Dynamic Weapon Movesets SE.esp";
+	
+	auto* dwmHighForm = dataHandler->LookupForm(kDWMHighPerkFormID, kDWMPlugin);
+	auto* dwmMidForm = dataHandler->LookupForm(kDWMMidPerkFormID, kDWMPlugin);
+	auto* dwmLowForm = dataHandler->LookupForm(kDWMLowPerkFormID, kDWMPlugin);
+	
+	// Cast to BGSPerk
+	if (dwmHighForm) {
+		dwmHighPerk = dwmHighForm->As<RE::BGSPerk>();
+	}
+	if (dwmMidForm) {
+		dwmMidPerk = dwmMidForm->As<RE::BGSPerk>();
+	}
+	if (dwmLowForm) {
+		dwmLowPerk = dwmLowForm->As<RE::BGSPerk>();
+	}
+	
 	stancesInitialized = true;
 	
-	// Log what we found (High/Low swapped based on user testing)
-	logger::info("Stances NG magic effect detection (from {}):", kPluginName);
+	// Log Stances NG results
+	logger::info("Stances NG magic effect detection (from {}):", kStancesNGPlugin);
 	logger::info("  Bear/High (0x{:03X}): {} (FormID: 0x{:08X})", 
 		kBearStanceFormID,
 		stanceHighEffect ? "Found" : "Not found",
@@ -734,9 +889,34 @@ void WeaponAdjustManager::InitStancesNG()
 		stanceLowEffect ? "Found" : "Not found",
 		stanceLowEffect ? stanceLowEffect->GetFormID() : 0);
 	
-	if (!stanceHighEffect && !stanceMidEffect && !stanceLowEffect) {
-		logger::warn("Stances NG installed but no stance magic effects found");
-		logger::warn("Make sure StancesNG.esp is loaded in your load order");
+	// Log Dynamic Weapon Movesets results
+	logger::info("Dynamic Weapon Movesets perk detection (from {}):", kDWMPlugin);
+	logger::info("  High (0x{:05X}): {} (FormID: 0x{:08X})", 
+		kDWMHighPerkFormID,
+		dwmHighPerk ? "Found" : "Not found",
+		dwmHighPerk ? dwmHighPerk->GetFormID() : 0);
+	logger::info("  Mid (0x{:05X}): {} (FormID: 0x{:08X})", 
+		kDWMMidPerkFormID,
+		dwmMidPerk ? "Found" : "Not found",
+		dwmMidPerk ? dwmMidPerk->GetFormID() : 0);
+	logger::info("  Low (0x{:05X}): {} (FormID: 0x{:08X})", 
+		kDWMLowPerkFormID,
+		dwmLowPerk ? "Found" : "Not found",
+		dwmLowPerk ? dwmLowPerk->GetFormID() : 0);
+	
+	bool foundStancesNG = stanceHighEffect || stanceMidEffect || stanceLowEffect;
+	bool foundDWM = dwmHighPerk || dwmMidPerk || dwmLowPerk;
+	
+	if (!foundStancesNG && !foundDWM) {
+		logger::warn("Stances mod detection enabled but no stance forms found");
+		logger::warn("Make sure StancesNG.esp or 'Stances - Dynamic Weapon Movesets SE.esp' is loaded");
+	} else {
+		if (foundStancesNG) {
+			logger::info("Stances NG stance detection active");
+		}
+		if (foundDWM) {
+			logger::info("Dynamic Weapon Movesets stance detection active");
+		}
 	}
 }
 
@@ -746,13 +926,34 @@ bool WeaponAdjustManager::IsStancesNGAvailable() const
 	return settings->stancesNGInstalled && settings->enableStanceSupport;
 }
 
+bool WeaponAdjustManager::IsCancelAttackSKSEInstalled() const
+{
+	// Check if CancelAttackSKSE.dll is loaded
+	// CancelAttackSKSE manually fires "attackStop" events when canceling attacks
+	static bool checked = false;
+	static bool installed = false;
+	
+	if (!checked) {
+		HMODULE module = GetModuleHandleA("CancelAttackSKSE.dll");
+		installed = (module != nullptr);
+		checked = true;
+		
+		if (installed) {
+			logger::info("CancelAttackSKSE detected - will use enhanced cancel sequence detection");
+		}
+	}
+	
+	return installed;
+}
+
 WeaponAdjustManager::StanceDetectionInfo WeaponAdjustManager::GetStanceDetectionInfo() const
 {
 	StanceDetectionInfo info;
 	info.initialized = stancesInitialized;
-	info.highFound = stanceHighEffect != nullptr;
-	info.midFound = stanceMidEffect != nullptr;
-	info.lowFound = stanceLowEffect != nullptr;
+	// Report high/mid/low as found if EITHER mod's form is found
+	info.highFound = (stanceHighEffect != nullptr) || (dwmHighPerk != nullptr);
+	info.midFound = (stanceMidEffect != nullptr) || (dwmMidPerk != nullptr);
+	info.lowFound = (stanceLowEffect != nullptr) || (dwmLowPerk != nullptr);
 	return info;
 }
 
@@ -768,85 +969,112 @@ Stance WeaponAdjustManager::GetCurrentStance() const
 		return Stance::Neutral;
 	}
 	
-	// Re-try initialization if effects weren't found (save may not have been loaded)
-	if (!stanceHighEffect && !stanceMidEffect && !stanceLowEffect) {
+	// Re-try initialization if no stance forms were found (save may not have been loaded)
+	bool hasStancesNG = stanceHighEffect || stanceMidEffect || stanceLowEffect;
+	bool hasDWM = dwmHighPerk || dwmMidPerk || dwmLowPerk;
+	if (!hasStancesNG && !hasDWM) {
 		const_cast<WeaponAdjustManager*>(this)->InitStancesNG();
 	}
 	
-	// Check which stance magic effect the player has active using HasMagicEffect
-	auto* magicTarget = player->AsMagicTarget();
-	if (!magicTarget) {
-		return Stance::Neutral;
-	}
-	
-	// Check for specific stance effects (primary method)
-	// Debug: Log which effect is detected
 	auto* debugSettings = Settings::GetSingleton();
 	
-	if (stanceHighEffect && magicTarget->HasMagicEffect(stanceHighEffect)) {
+	// ========================
+	// Check Stances NG magic effects (primary method)
+	// ========================
+	auto* magicTarget = player->AsMagicTarget();
+	if (magicTarget) {
+		if (stanceHighEffect && magicTarget->HasMagicEffect(stanceHighEffect)) {
+			if (debugSettings->debugLogging) {
+				logger::debug("Stance detected via StancesNG HighEffect (Bear 0x803): returning High");
+			}
+			return Stance::High;
+		}
+		if (stanceMidEffect && magicTarget->HasMagicEffect(stanceMidEffect)) {
+			if (debugSettings->debugLogging) {
+				logger::debug("Stance detected via StancesNG MidEffect (Wolf 0x805): returning Mid");
+			}
+			return Stance::Mid;
+		}
+		if (stanceLowEffect && magicTarget->HasMagicEffect(stanceLowEffect)) {
+			if (debugSettings->debugLogging) {
+				logger::debug("Stance detected via StancesNG LowEffect (Hawk 0x806): returning Low");
+			}
+			return Stance::Low;
+		}
+	}
+	
+	// ========================
+	// Check Dynamic Weapon Movesets perks
+	// ========================
+	// Neutral = no stance perk active (player doesn't have any of the stance perks)
+	if (dwmHighPerk && player->HasPerk(dwmHighPerk)) {
 		if (debugSettings->debugLogging) {
-			logger::debug("Stance detected via HighEffect (Bear 0x803): returning High");
+			logger::debug("Stance detected via DWM HighPerk (0x42518): returning High");
 		}
 		return Stance::High;
 	}
-	if (stanceMidEffect && magicTarget->HasMagicEffect(stanceMidEffect)) {
+	if (dwmMidPerk && player->HasPerk(dwmMidPerk)) {
 		if (debugSettings->debugLogging) {
-			logger::debug("Stance detected via MidEffect (Wolf 0x805): returning Mid");
+			logger::debug("Stance detected via DWM MidPerk (0x42519): returning Mid");
 		}
 		return Stance::Mid;
 	}
-	if (stanceLowEffect && magicTarget->HasMagicEffect(stanceLowEffect)) {
+	if (dwmLowPerk && player->HasPerk(dwmLowPerk)) {
 		if (debugSettings->debugLogging) {
-			logger::debug("Stance detected via LowEffect (Hawk 0x806): returning Low");
+			logger::debug("Stance detected via DWM LowPerk (0x4251A): returning Low");
 		}
 		return Stance::Low;
 	}
 	
+	// ========================
 	// Fallback: Check active effects for stance keywords in the effect name
+	// ========================
 	// This catches cases where the effect FormIDs are different (custom patches, etc.)
-	auto* activeEffects = magicTarget->GetActiveEffectList();
-	if (activeEffects) {
-		for (auto* effect : *activeEffects) {
-			if (!effect || !effect->effect || !effect->effect->baseEffect) continue;
-			
-			auto* baseEffect = effect->effect->baseEffect;
-			const char* effectName = baseEffect->GetName();
-			const char* editorID = baseEffect->GetFormEditorID();
-			
-			if (effectName || editorID) {
-				std::string nameStr = effectName ? effectName : "";
-				std::string editorStr = editorID ? editorID : "";
+	if (magicTarget) {
+		auto* activeEffects = magicTarget->GetActiveEffectList();
+		if (activeEffects) {
+			for (auto* effect : *activeEffects) {
+				if (!effect || !effect->effect || !effect->effect->baseEffect) continue;
 				
-				// Convert to lowercase for comparison
-				std::transform(nameStr.begin(), nameStr.end(), nameStr.begin(), ::tolower);
-				std::transform(editorStr.begin(), editorStr.end(), editorStr.begin(), ::tolower);
+				auto* baseEffect = effect->effect->baseEffect;
+				const char* effectName = baseEffect->GetName();
+				const char* editorID = baseEffect->GetFormEditorID();
 				
-				// Check for bear/high stance (swapped)
-				if ((nameStr.find("high") != std::string::npos || nameStr.find("bear") != std::string::npos) && 
-				    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
-					if (debugSettings->debugLogging) {
-						logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning High", 
-							effectName ? effectName : "null", editorID ? editorID : "null");
+				if (effectName || editorID) {
+					std::string nameStr = effectName ? effectName : "";
+					std::string editorStr = editorID ? editorID : "";
+					
+					// Convert to lowercase for comparison
+					std::transform(nameStr.begin(), nameStr.end(), nameStr.begin(), ::tolower);
+					std::transform(editorStr.begin(), editorStr.end(), editorStr.begin(), ::tolower);
+					
+					// Check for bear/high stance (swapped)
+					if ((nameStr.find("high") != std::string::npos || nameStr.find("bear") != std::string::npos) && 
+					    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
+						if (debugSettings->debugLogging) {
+							logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning High", 
+								effectName ? effectName : "null", editorID ? editorID : "null");
+						}
+						return Stance::High;
 					}
-					return Stance::High;
-				}
-				// Check for wolf/mid stance
-				if ((nameStr.find("mid") != std::string::npos || nameStr.find("wolf") != std::string::npos) && 
-				    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
-					if (debugSettings->debugLogging) {
-						logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning Mid", 
-							effectName ? effectName : "null", editorID ? editorID : "null");
+					// Check for wolf/mid stance
+					if ((nameStr.find("mid") != std::string::npos || nameStr.find("wolf") != std::string::npos) && 
+					    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
+						if (debugSettings->debugLogging) {
+							logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning Mid", 
+								effectName ? effectName : "null", editorID ? editorID : "null");
+						}
+						return Stance::Mid;
 					}
-					return Stance::Mid;
-				}
-				// Check for hawk/low stance (swapped)
-				if ((nameStr.find("low") != std::string::npos || nameStr.find("hawk") != std::string::npos) && 
-				    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
-					if (debugSettings->debugLogging) {
-						logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning Low", 
-							effectName ? effectName : "null", editorID ? editorID : "null");
+					// Check for hawk/low stance (swapped)
+					if ((nameStr.find("low") != std::string::npos || nameStr.find("hawk") != std::string::npos) && 
+					    (nameStr.find("stance") != std::string::npos || editorStr.find("stance") != std::string::npos)) {
+						if (debugSettings->debugLogging) {
+							logger::debug("Stance detected via FALLBACK (name='{}' editorID='{}'): returning Low", 
+								effectName ? effectName : "null", editorID ? editorID : "null");
+						}
+						return Stance::Low;
 					}
-					return Stance::Low;
 				}
 			}
 		}
@@ -883,16 +1111,23 @@ void WeaponAdjustManager::Init()
 
 void WeaponAdjustManager::OnSaveLoaded()
 {
-	logger::info("Save loaded - initializing Stances NG detection");
+	logger::info("Save loaded - initializing stance mod detection");
 	saveLoaded = true;
 	
 	// Reset stances state to force re-initialization with the new save
 	stancesInitialized = false;
+	
+	// Reset Stances NG magic effects
 	stanceHighEffect = nullptr;
 	stanceMidEffect = nullptr;
 	stanceLowEffect = nullptr;
 	
-	// Now initialize Stances NG (will succeed now that saveLoaded is true)
+	// Reset Dynamic Weapon Movesets perks
+	dwmHighPerk = nullptr;
+	dwmMidPerk = nullptr;
+	dwmLowPerk = nullptr;
+	
+	// Now initialize stance mods (will succeed now that saveLoaded is true)
 	InitStancesNG();
 }
 
@@ -1023,11 +1258,50 @@ WeaponAdjustManager::ActiveActionType WeaponAdjustManager::GetActiveActionType(R
 	}
 	
 	// Check blocking (held state)
-	// Use native IsBlocking() as primary - it's most reliable for held actions
-	// But skip if we're in cooldown after BlockStop (to allow blend-back to complete)
+	// Use event-based detection as PRIMARY: blockEventActive is set by blockStartOut, cleared by blockStop
+	// This ensures we immediately stop detecting Block when blockStop fires
+	// Use native IsBlocking() as FALLBACK only when cooldown has expired (prevents re-triggering)
 	if (a_blend.blendDuringBlock) {
-		if (blockStopCooldown <= 0.0f && a_player->IsBlocking()) {
+		// Primary: event-based detection (most reliable for blend timing)
+		if (blockEventActive) {
+			auto* settings = Settings::GetSingleton();
+			// Rate-limited debug logging for block detection
+			{
+				static float blockLogTimer = 0.0f;
+				blockLogTimer += 0.016f;
+				if (blockLogTimer > 0.5f) {
+					FPWA_DEBUG_LOG("BLOCK DETECTED via blockEventActive=true");
+					blockLogTimer = 0.0f;
+				}
+			}
 			return ActiveActionType::Block;
+		}
+		// Fallback: native detection (catches cases where blockStartOut wasn't received)
+		// Skip if we're in cooldown after BlockStop (to allow blend-back to complete)
+		if (blockStopCooldown <= 0.0f && a_player->IsBlocking()) {
+			auto* settings = Settings::GetSingleton();
+			// Rate-limited debug logging for native block detection
+			{
+				static float nativeBlockLogTimer = 0.0f;
+				nativeBlockLogTimer += 0.016f;
+				if (nativeBlockLogTimer > 0.5f) {
+					FPWA_DEBUG_LOG("BLOCK DETECTED via native IsBlocking() fallback");
+					nativeBlockLogTimer = 0.0f;
+				}
+			}
+			return ActiveActionType::Block;
+		}
+	} else {
+		// Log if block detection is disabled
+		auto* settings = Settings::GetSingleton();
+		if (settings->debugLogging && (blockEventActive || a_player->IsBlocking())) {
+			static float disabledLogTimer = 0.0f;
+			disabledLogTimer += 0.016f;
+			if (disabledLogTimer > 1.0f) {
+				logger::info("BLOCK NOT DETECTED: blendDuringBlock=false (blockEventActive={}, IsBlocking={})",
+					blockEventActive, a_player->IsBlocking());
+				disabledLogTimer = 0.0f;
+			}
 		}
 	}
 	
@@ -1035,7 +1309,12 @@ WeaponAdjustManager::ActiveActionType WeaponAdjustManager::GetActiveActionType(R
 	// Skip if we received EndAnimatedCameraDelta or SprintStop (to allow blend-back)
 	// Also skip during cooldown to prevent re-detection
 	// Also skip if player is in the air - jump offset system handles that state
-	if (a_blend.blendDuringSprint) {
+	// 
+	// IMPORTANT: If a sprint offset variant is configured, we do NOT treat sprint as an action.
+	// The sprintBlendFactor handles the pose transition (normal offset <-> sprint offset),
+	// so the action system should not also try to remove offsets. This prevents double-blending
+	// where both systems fight each other during sprint and create jarring transitions when sprint ends.
+	if (a_blend.blendDuringSprint && !hasSprintOffsetConfigured) {
 		bool isInAir = a_player->IsInMidair();
 		if (sprintStopCooldown <= 0.0f && !endAnimatedCameraDeltaReceived && !isInAir && actorState->IsSprinting()) {
 			return ActiveActionType::Sprint;
@@ -1245,9 +1524,7 @@ void WeaponAdjustManager::UpdateActionBlend(RE::PlayerCharacter* a_player, const
 		!inAction && a_player->IsInMidair()) {
 		actionBlendProgress = 0.0f;
 		actionBlendFactor = 1.0f;
-		if (settings->debugLogging) {
-			logger::info("Sprint->Jump transition: instantly reset action blend to apply jump offset");
-		}
+		FPWA_DEBUG_LOG("Sprint->Jump transition: instantly reset action blend to apply jump offset");
 	}
 	
 	// Reset blend-back tracking when new action starts (BEFORE checking shouldBlendBack)
@@ -1270,14 +1547,19 @@ void WeaponAdjustManager::UpdateActionBlend(RE::PlayerCharacter* a_player, const
 			sprintStopReceived = false;
 			endAnimatedCameraDeltaReceived = false;
 			recoilAttackStopReceived = false;
+			interruptCastReceived = false;
+			// NOTE: Do NOT clear cancelSequenceActive here!
+			// It needs to persist through the action transition so the cancel-sequence attackStop can see it.
+			// cancelSequenceActive is cleared by attackStop after processing the cancel sequence.
 		}
 		
-		if (settings->debugLogging && previousActionType != currentActionType) {
-			const char* actionNames[] = { "None", "Attack", "Block", "ShieldBash", "Bow", "Magic", "Sprint", "Recoil", "GPMA" };
-			logger::info("Action type changed: {} -> {}, flags {}",
+		{
+			static constexpr const char* actionNames[] = { "None", "Attack", "Block", "ShieldBash", "Bow", "Magic", "Sprint", "Recoil", "GPMA" };
+			FPWA_DEBUG_LOG("NEW ACTION STARTED: {} -> {}, inAction={}, progress={:.3f}, factor={:.3f}, blendDuringBlock={}",
 				actionNames[static_cast<int>(previousActionType)],
 				actionNames[static_cast<int>(currentActionType)],
-				currentActionType == ActiveActionType::Recoil ? "preserved (recoil)" : "reset");
+				inAction, actionBlendProgress, actionBlendFactor,
+				a_blend.blendDuringBlock);
 		}
 	}
 	
@@ -1379,9 +1661,9 @@ void WeaponAdjustManager::UpdateActionBlend(RE::PlayerCharacter* a_player, const
 	// If we just started blending back, log it
 	if (shouldBlendBack && !blendBackTriggered && inAction) {
 		blendBackTriggered = true;
-		if (settings->debugLogging) {
-			const char* actionNames[] = { "None", "Attack", "Block", "ShieldBash", "Bow", "Magic", "Sprint", "Recoil", "GPMA" };
-			logger::info("Starting blend-back while still in {} (trigger event)", 
+		{
+			static constexpr const char* actionNames[] = { "None", "Attack", "Block", "ShieldBash", "Bow", "Magic", "Sprint", "Recoil", "GPMA" };
+			FPWA_DEBUG_LOG("Starting blend-back while still in {} (trigger event)", 
 				actionNames[static_cast<int>(currentActionType)]);
 		}
 	}
@@ -1418,27 +1700,40 @@ void WeaponAdjustManager::UpdateActionBlend(RE::PlayerCharacter* a_player, const
 	static const char* actionNames[] = { "None", "Attack", "Block", "ShieldBash", "Bow", "Magic", "Sprint", "Recoil", "GPMA" };
 	// Use lastActiveActionType for logging during blend-back to show which config is being used
 	ActiveActionType logActionType = inAction ? currentActionType : lastActiveActionType;
-	if (settings->debugLogging) {
-		if (inAction != previousInAction || currentActionType != previousActionType) {
-			logger::info("Action state change: inAction={}->{}, type={}, usingConfig={}, progress={:.3f}, factor={:.3f}, target={:.2f}",
-				previousInAction, inAction, actionNames[static_cast<int>(currentActionType)],
-				actionNames[static_cast<int>(logActionType)],
-				actionBlendProgress, actionBlendFactor, targetFactor);
-		} else if (isBlending) {
-			// Log every frame while blending
-			logger::info("Action[{}] blending: progress={:.3f}->{:.3f}, factor={:.3f}, target={:.2f}, speed={:.1f}, blendBack={}",
-				actionNames[static_cast<int>(logActionType)],
-				prevProgress, actionBlendProgress, actionBlendFactor, targetFactor, speed, shouldBlendBack);
+	// Detailed block-specific logging
+	if (logActionType == ActiveActionType::Block || previousActionType == ActiveActionType::Block || 
+		lastActiveActionType == ActiveActionType::Block) {
+		static bool wasLoggingBlock = false;
+		bool shouldLogBlock = isBlending || inAction != previousInAction || currentActionType != previousActionType;
+		if (shouldLogBlock || wasLoggingBlock) {
+			FPWA_DEBUG_LOG("BLOCK BLEND: inAction={}, type={}, lastActive={}, blockEventActive={}, blockAttackStopReceived={}, blockStopReceived={}",
+				inAction, actionNames[static_cast<int>(currentActionType)], 
+				actionNames[static_cast<int>(lastActiveActionType)],
+				blockEventActive, blockAttackStopReceived, blockStopReceived);
+			FPWA_DEBUG_LOG("  progress={:.3f}->{:.3f}, factor={:.3f}, target={:.2f}, shouldBlendBack={}, blendBackTriggered={}, speed={:.1f}",
+				prevProgress, actionBlendProgress, actionBlendFactor, targetFactor, shouldBlendBack, blendBackTriggered, speed);
+			wasLoggingBlock = isBlending;
 		}
+	}
+	
+	// Additional debug logging for other actions
+	if (inAction != previousInAction || currentActionType != previousActionType) {
+		FPWA_DEBUG_LOG("Action state change: inAction={}->{}, type={}, usingConfig={}, progress={:.3f}, factor={:.3f}, target={:.2f}",
+			previousInAction, inAction, actionNames[static_cast<int>(currentActionType)],
+			actionNames[static_cast<int>(logActionType)],
+			actionBlendProgress, actionBlendFactor, targetFactor);
+	} else if (isBlending) {
+		// Log every frame while blending
+		FPWA_DEBUG_LOG("Action[{}] blending: progress={:.3f}->{:.3f}, factor={:.3f}, target={:.2f}, speed={:.1f}, blendBack={}",
+			actionNames[static_cast<int>(logActionType)],
+			prevProgress, actionBlendProgress, actionBlendFactor, targetFactor, speed, shouldBlendBack);
 	}
 	
 	wasInAction = inAction;
 	
 	// Clean up recoil state when blend-back completes
 	if (!inAction && actionBlendProgress <= 0.01f && (recoilEventActive || recoilAttackStopReceived)) {
-		if (settings->debugLogging) {
-			logger::info("Recoil blend-back complete, clearing recoil state");
-		}
+		FPWA_DEBUG_LOG("Recoil blend-back complete, clearing recoil state");
 		recoilEventActive = false;
 		recoilAttackStopReceived = false;
 	}
@@ -1747,21 +2042,37 @@ void WeaponAdjustManager::UpdateSprintBlend(RE::PlayerCharacter* a_player, const
 	// Track previous state
 	wasSprintingForOffset = isSprintingForOffset;
 	
-	// Detect sprint state - use the ActorState's IsSprinting() function
-	// Note: This is for OFFSET blending, separate from action-based sprint detection
+	// Detect sprint offset state using events with IsSprinting() as fallback
+	// Primary: StartAnimatedCameraDelta (blend in) / EndAnimatedCameraDelta (blend out)
+	// Fallback: IsSprinting() for when events aren't received
 	auto* actorState = a_player ? a_player->AsActorState() : nullptr;
-	isSprintingForOffset = actorState && actorState->IsSprinting();
+	bool isSprintingState = actorState && actorState->IsSprinting();
+	
+	// Event-based detection takes priority
+	if (sprintOffsetEventActive) {
+		// StartAnimatedCameraDelta was received - sprint offset should be active
+		isSprintingForOffset = true;
+	} else if (endAnimatedCameraDeltaReceived) {
+		// EndAnimatedCameraDelta was received - sprint offset should be inactive
+		isSprintingForOffset = false;
+	} else {
+		// Fallback to IsSprinting() state
+		isSprintingForOffset = isSprintingState;
+	}
 	
 	// Target: 0 = not sprinting, 1 = sprinting
 	float targetProgress = isSprintingForOffset ? 1.0f : 0.0f;
-	float speed = a_blend.sprintBlendSpeed;
-	BlendType curveType = a_blend.sprintBlendType;
+	
+	// Use separate blend in/out speeds and curve types
+	bool blendingIn = sprintBlendProgress < targetProgress;
+	float speed = blendingIn ? a_blend.sprintBlendInSpeed : a_blend.sprintBlendOutSpeed;
+	BlendType curveType = blendingIn ? a_blend.sprintBlendInType : a_blend.sprintBlendOutType;
 	
 	// Update progress toward target
 	float prevProgress = sprintBlendProgress;
 	float progressDelta = cappedDelta * speed;
 	
-	if (sprintBlendProgress < targetProgress) {
+	if (blendingIn) {
 		sprintBlendProgress = std::min(targetProgress, sprintBlendProgress + progressDelta);
 	} else if (sprintBlendProgress > targetProgress) {
 		sprintBlendProgress = std::max(targetProgress, sprintBlendProgress - progressDelta);
@@ -1772,8 +2083,8 @@ void WeaponAdjustManager::UpdateSprintBlend(RE::PlayerCharacter* a_player, const
 	
 	// Debug logging on state change
 	if (settings->debugLogging && isSprintingForOffset != wasSprintingForOffset) {
-		logger::info("Sprint offset state change: sprinting={} -> {}, progress={:.3f}, factor={:.3f}",
-			wasSprintingForOffset, isSprintingForOffset, sprintBlendProgress, sprintBlendFactor);
+		logger::info("Sprint offset state change: sprinting={} -> {}, eventActive={}, endReceived={}, progress={:.3f}",
+			wasSprintingForOffset, isSprintingForOffset, sprintOffsetEventActive, endAnimatedCameraDeltaReceived, sprintBlendProgress);
 	}
 	
 	// Log while actively blending
@@ -1808,17 +2119,13 @@ void WeaponAdjustManager::UpdateGPMABlend(const BlendSettings& a_blend, float a_
 				gpmaPolling = false;
 				gpmaPollTimer = 0.0f;
 				
-				if (settings->debugLogging) {
-					logger::info("GPMA: bOffsetGPMA=true detected, blending out offsets");
-				}
+				FPWA_DEBUG_LOG("GPMA: bOffsetGPMA=true detected, blending out offsets");
 			} else if (gpmaPollTimer >= GPMA_POLL_WINDOW) {
 				// Polling window expired without GPMA starting
 				gpmaPolling = false;
 				gpmaPollTimer = 0.0f;
 				
-				if (settings->debugLogging) {
-					logger::info("GPMA: Poll window expired, bOffsetGPMA never became true");
-				}
+				FPWA_DEBUG_LOG("GPMA: Poll window expired, bOffsetGPMA never became true");
 			}
 		} else if (gpmaActive) {
 			// GPMA is active - check if it ended
@@ -1827,9 +2134,7 @@ void WeaponAdjustManager::UpdateGPMABlend(const BlendSettings& a_blend, float a_
 				gpmaActive = false;
 				gpmaBlendingBack = true;
 				
-				if (settings->debugLogging) {
-					logger::info("GPMA: bOffsetGPMA=false detected, blending back in");
-				}
+				FPWA_DEBUG_LOG("GPMA: bOffsetGPMA=false detected, blending back in");
 			}
 		}
 	}
@@ -1870,9 +2175,7 @@ void WeaponAdjustManager::UpdateGPMABlend(const BlendSettings& a_blend, float a_
 		gpmaBlendingBack = false;
 		gpmaBlendProgress = 0.0f;
 		gpmaBlendFactor = 0.0f;
-		if (settings->debugLogging) {
-			logger::info("GPMA blend-back complete");
-		}
+		FPWA_DEBUG_LOG("GPMA blend-back complete");
 	}
 	
 	// Debug logging on blend state change
@@ -1910,10 +2213,8 @@ void WeaponAdjustManager::UpdateStanceBlend(const BlendSettings& a_blend, float 
 	stanceBlendFactor = ApplyBlendCurve(stanceBlendProgress, curveType);
 	
 	// Log while actively blending
-	if (settings->debugLogging) {
-		logger::info("Stance blend: {:.3f}->{:.3f}, factor={:.3f}, to={}",
+	FPWA_DEBUG_LOG("Stance blend: {:.3f}->{:.3f}, factor={:.3f}, to={}",
 			prevProgress, stanceBlendProgress, stanceBlendFactor, GetStanceName(currentStance));
-	}
 }
 
 void WeaponAdjustManager::UpdateAnimTimingOverlay()
@@ -2016,9 +2317,29 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	auto* ui = RE::UI::GetSingleton();
 	bool isPaused = ui && (ui->GameIsPaused() || ui->numPausesGame > 0);
 	
-	// When paused, apply the cached transform directly to avoid state check issues
+	// Check if SKSE Menu Framework menu is open
+	// When open, we need to recalculate offsets with current settings for live preview
+	bool skseMenuOpen = Menu::IsSKSEMenuFrameworkMenuOpen();
+	
+	// Debug notifications for menu detection (visible in-game)
+	static bool lastLoggedMenuState = false;
+	static int debugCounter = 0;
+	if (skseMenuOpen != lastLoggedMenuState) {
+		debugCounter++;
+		logger::info("SKSE Menu Framework detected: {} (isPaused={})", skseMenuOpen, isPaused);
+		RE::DebugNotification(fmt::format("Menu detected: {} (paused={})", skseMenuOpen ? "OPEN" : "CLOSED", isPaused).c_str());
+		lastLoggedMenuState = skseMenuOpen;
+	}
+	
+	// Also log every 60 frames when menu is open to confirm it's being detected
+	if (skseMenuOpen && (debugCounter % 60 == 0)) {
+		logger::info("Menu still open - recalculating offsets (isPaused={})", isPaused);
+	}
+	
+	// When paused (but NOT when SKSE Menu Framework is open), apply cached transform
 	// This prevents arms from disappearing when opening console
-	if (isPaused && lastAppliedTransform.valid) {
+	// When SKSE Menu Framework IS open, we continue to recalculate for live adjustment preview
+	if (isPaused && lastAppliedTransform.valid && !skseMenuOpen) {
 		ApplyCachedTransform();
 		return;
 	}
@@ -2055,6 +2376,10 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 		jumpBlendProgress = 0.0f;
 		sprintBlendFactor = 0.0f;
 		sprintBlendProgress = 0.0f;
+		hasSprintOffsetConfigured = false;
+		sprintOffsetEventActive = false;
+		startAnimatedCameraDeltaReceived = false;
+		endAnimatedCameraDeltaReceived = false;
 		lastAppliedTransform.valid = false;
 		return;
 	}
@@ -2231,6 +2556,11 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 		}
 	}
 	
+	// Track if a sprint offset is configured for the current weapon
+	// When true, sprint is handled by sprintBlendFactor (offset interpolation) 
+	// and NOT by actionBlendFactor (action removal). This prevents double-blending.
+	hasSprintOffsetConfigured = (sprintOffset != nullptr);
+	
 	// If no offsets at all and no settings offset, nothing to apply (but still allow stance blend to complete)
 	if (!normalOffset && !sneakOffset && !normalJumpOffset && !sneakJumpOffset && !sprintOffset && !settingsOffset && stanceBlendFactor >= 0.999f) {
 		return;
@@ -2246,11 +2576,12 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	                                         (sneakJumpOffset ? sneakJumpOffset->blend : BlendSettings())))));
 	
 	// Log blend settings being used occasionally (only when debug logging enabled)
-	if (settings->debugLogging) {
+	// Rate-limited blend settings logging
+	{
 		static float blendSettingsLogTimer = 0.0f;
 		blendSettingsLogTimer += a_delta;
 		if (blendSettingsLogTimer > 10.0f) {
-			logger::info("Blend settings: equipSpeed={:.1f}, holsterSpeed={:.1f}, attackIn={:.1f}, sprintSpeed={:.1f}",
+			FPWA_DEBUG_LOG("Blend settings: equipSpeed={:.1f}, holsterSpeed={:.1f}, attackIn={:.1f}, sprintSpeed={:.1f}",
 				blendSettings.equipBlendSpeed, blendSettings.holsterBlendSpeed,
 				blendSettings.attack.blendInSpeed, blendSettings.sprintBlendSpeed);
 			blendSettingsLogTimer = 0.0f;
@@ -2280,12 +2611,15 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	float combinedBlend = baseBlend * (1.0f - gpmaBlendFactor);  // GPMA blends out the entire offset
 	
 	// Debug logging for blend factors
-	if (settings->debugLogging) {
+	// Rate-limited blend factor logging
+	{
 		static float logTimer = 0.0f;
 		logTimer += a_delta;
 		if (logTimer > 1.0f) {  // Log every second
-			logger::info("Blend factors: equip={:.2f}, action={:.2f}, anim={:.2f}, gpma={:.2f}, combined={:.2f}",
-				equipBlendFactor, actionBlendFactor, animationBlendFactor, gpmaBlendFactor, combinedBlend);
+			FPWA_DEBUG_LOG("Blend factors: equip={:.2f}, action={:.2f}, anim={:.2f}, gpma={:.2f}, sprint={:.2f}, combined={:.2f}",
+				equipBlendFactor, actionBlendFactor, animationBlendFactor, gpmaBlendFactor, sprintBlendFactor, combinedBlend);
+			FPWA_DEBUG_LOG("  sprintConfigured={}, sprintingForOffset={}, hasSprintOffset={}",
+				hasSprintOffsetConfigured, isSprintingForOffset, sprintOffset != nullptr);
 			logTimer = 0.0f;
 		}
 	}
@@ -2400,11 +2734,9 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 		}
 		stanceBlendProgress = 0.0f;
 		stanceBlendFactor = 0.0f;
-		if (settings->debugLogging) {
-			logger::info("Stance change: {} -> {}, capturing from ({:.2f}, {:.2f}, {:.2f})", 
+		FPWA_DEBUG_LOG("Stance change: {} -> {}, capturing from ({:.2f}, {:.2f}, {:.2f})", 
 				GetStanceName(previousStance), GetStanceName(currentStance),
 				stanceFromPosX, stanceFromPosY, stanceFromPosZ);
-		}
 	}
 	
 	// Step 4: Interpolate between captured stance values and target stance values
@@ -2422,12 +2754,25 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	                 std::abs(finalRotX) > 0.001f || std::abs(finalRotY) > 0.001f || std::abs(finalRotZ) > 0.001f ||
 	                 std::abs(finalScale - 1.0f) > 0.001f;
 	
+	// Debug: Log when sprint offset should be active but final values are zero
+	if (settings->debugLogging && hasSprintOffsetConfigured && sprintBlendFactor > 0.1f) {
+		static float sprintLogTimer = 0.0f;
+		sprintLogTimer += a_delta;
+		if (sprintLogTimer > 0.5f) {
+			logger::info("Sprint offset active: sprintBlend={:.2f}, final=({:.1f},{:.1f},{:.1f}), hasOffset={}",
+				sprintBlendFactor, finalPosX, finalPosY, finalPosZ, hasOffset);
+			sprintLogTimer = 0.0f;
+		}
+	}
+	
 	if (!hasOffset) {
 		lastAppliedTransform.valid = false;
 		return;
 	}
 	
-	// Cache the transform for pause stability
+	// Cache the transform for deferred application
+	// The actual skeleton modification is done in ApplyDeferredTransform() 
+	// which runs AFTER game animations (frame-gen safe)
 	lastAppliedTransform.posX = finalPosX;
 	lastAppliedTransform.posY = finalPosY;
 	lastAppliedTransform.posZ = finalPosZ;
@@ -2438,38 +2783,192 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	lastAppliedTransform.combinedBlend = combinedBlend;
 	lastAppliedTransform.valid = true;
 	
-	// Get cached spine node (avoids per-frame lookups)
+	// NOTE: Skeleton modification is now done in ApplyDeferredTransform()
+	// which is called from the UpdateFirstPerson hook AFTER game animations run.
+	// This is required for frame generation compatibility.
+}
+
+void WeaponAdjustManager::CalculateOffsets(float a_delta)
+{
+	// CalculateOffsets is an alias for ApplyOffsets for the new two-hook architecture.
+	// ApplyOffsets now only calculates and caches - doesn't apply to skeleton.
+	ApplyOffsets(a_delta);
+}
+
+void WeaponAdjustManager::ApplyDeferredTransform()
+{
+	// Apply the cached transform to skeleton AFTER game animations have run.
+	// This is called from the UpdateFirstPerson hook which runs after animation update.
+	// This timing is critical for frame generation compatibility.
+	
+	auto* settings = Settings::GetSingleton();
+	if (!settings->enabled) {
+		return;
+	}
+	
+	// Check if game is paused (console, menus, etc.)
+	auto* ui = RE::UI::GetSingleton();
+	bool isPaused = ui && (ui->GameIsPaused() || ui->numPausesGame > 0);
+	
+	// Check if SKSE Menu Framework menu is open
+	// When open, we want to disable absolute positioning so offset changes are reflected in real-time
+	bool skseMenuOpen = Menu::IsSKSEMenuFrameworkMenuOpen();
+	skipBaselineCapture = skseMenuOpen;
+	
+	// When SKSE Menu Framework is open, force recalculation with current settings
+	// This is needed because MainUpdateHook might not run when paused, so we recalculate here
+	if (skseMenuOpen) {
+		// Force recalculation with zero delta (paused state)
+		ApplyOffsets(0.0f);
+		// Invalidate baseline to force additive transforms for live preview
+		InvalidateBaselineTransform();
+	} else if (!isPaused) {
+		// When NOT paused (and menu not open), invalidate baseline normally
+		InvalidateBaselineTransform();
+	}
+	
+	// Only apply if we have a valid cached transform
+	if (!lastAppliedTransform.valid) {
+		return;
+	}
+	
+	// Get cached spine node
 	RE::NiNode* targetNode = GetCachedSpineNode();
 	if (!targetNode) {
 		return;
 	}
 	
-	auto* fpNode = cachedFPNode;  // Use cached FP node for scene graph update
-	
-	// Apply blended position offset
-	targetNode->local.translate.x += finalPosX * combinedBlend;
-	targetNode->local.translate.y += finalPosY * combinedBlend;
-	targetNode->local.translate.z += finalPosZ * combinedBlend;
-	
-	// Apply blended rotation offset if any
-	if (std::abs(finalRotX) > 0.001f || std::abs(finalRotY) > 0.001f || std::abs(finalRotZ) > 0.001f) {
-		float blendedRotX = finalRotX * combinedBlend;
-		float blendedRotY = finalRotY * combinedBlend;
-		float blendedRotZ = finalRotZ * combinedBlend;
-		RE::NiMatrix3 rotMatrix = EulerToMatrix(blendedRotX, blendedRotY, blendedRotZ);
-		targetNode->local.rotate = targetNode->local.rotate * rotMatrix;
+	auto* fpNode = cachedFPNode;
+	if (!fpNode) {
+		return;
 	}
+	
+	// Apply transform with selective propagation (preserves spell/particle effects)
+	ApplyTransformWithSelectivePropagation(targetNode, fpNode);
+}
+
+void WeaponAdjustManager::CaptureBaselineTransform(RE::NiNode* a_targetNode)
+{
+	if (!a_targetNode) return;
+	
+	baselineTransform.translate = a_targetNode->local.translate;
+	baselineTransform.rotate = a_targetNode->local.rotate;
+	baselineTransform.scale = a_targetNode->local.scale;
+	baselineTransform.captured = true;
+}
+
+void WeaponAdjustManager::InvalidateBaselineTransform()
+{
+	baselineTransform.captured = false;
+}
+
+void WeaponAdjustManager::ApplyTransformWithSelectivePropagation(RE::NiNode* a_targetNode, RE::NiNode* a_fpNode)
+{
+	// Capture baseline transform on first application (before we modify anything)
+	// This allows us to use ABSOLUTE positioning instead of additive, preventing
+	// offset accumulation during menus/pause when the game doesn't reset the skeleton
+	// 
+	// EXCEPTION: When skipBaselineCapture is true (SKSE Menu Framework open, no vanilla menus),
+	// we skip capturing baseline and use pure additive transforms instead
+	bool useBaseline = !skipBaselineCapture;
+	
+	if (useBaseline && !baselineTransform.captured) {
+		CaptureBaselineTransform(a_targetNode);
+	}
+	
+	// Apply transforms to spine node (cascades to arms and weapon)
+	float blend = lastAppliedTransform.combinedBlend;
+	
+	// Use ABSOLUTE positioning when baseline is captured, otherwise use additive
+	// Absolute: baseline + offset (prevents accumulation during pause)
+	// Additive: current += offset (normal behavior when game resets skeleton each frame)
+	if (useBaseline && baselineTransform.captured) {
+		a_targetNode->local.translate.x = baselineTransform.translate.x + lastAppliedTransform.posX * blend;
+		a_targetNode->local.translate.y = baselineTransform.translate.y + lastAppliedTransform.posY * blend;
+		a_targetNode->local.translate.z = baselineTransform.translate.z + lastAppliedTransform.posZ * blend;
+	} else {
+		// Additive transforms - used when SKSE Menu Framework is open alone, or fallback
+		a_targetNode->local.translate.x += lastAppliedTransform.posX * blend;
+		a_targetNode->local.translate.y += lastAppliedTransform.posY * blend;
+		a_targetNode->local.translate.z += lastAppliedTransform.posZ * blend;
+	}
+	
+	// Apply blended rotation offset
+	// For rotation, we apply relative to baseline rotation matrix
+	if (std::abs(lastAppliedTransform.rotX) > 0.001f || 
+	    std::abs(lastAppliedTransform.rotY) > 0.001f || 
+	    std::abs(lastAppliedTransform.rotZ) > 0.001f) {
+		float blendedRotX = lastAppliedTransform.rotX * blend;
+		float blendedRotY = lastAppliedTransform.rotY * blend;
+		float blendedRotZ = lastAppliedTransform.rotZ * blend;
+		RE::NiMatrix3 rotMatrix = EulerToMatrix(blendedRotX, blendedRotY, blendedRotZ);
+		
+		if (useBaseline && baselineTransform.captured) {
+			// Absolute: baseline rotation * our rotation offset
+			a_targetNode->local.rotate = baselineTransform.rotate * rotMatrix;
+		} else {
+			// Additive: multiply onto current
+			a_targetNode->local.rotate = a_targetNode->local.rotate * rotMatrix;
+		}
+	} else if (useBaseline && baselineTransform.captured) {
+		// No rotation offset, restore baseline rotation
+		a_targetNode->local.rotate = baselineTransform.rotate;
+	}
+	// When not using baseline and no rotation offset, leave rotation unchanged
 	
 	// Apply blended scale if different from 1.0
-	if (std::abs(finalScale - 1.0f) > 0.001f) {
-		float blendedScale = 1.0f + (finalScale - 1.0f) * combinedBlend;
-		targetNode->local.scale *= blendedScale;
+	if (std::abs(lastAppliedTransform.scale - 1.0f) > 0.001f) {
+		float blendedScale = 1.0f + (lastAppliedTransform.scale - 1.0f) * blend;
+		if (useBaseline && baselineTransform.captured) {
+			a_targetNode->local.scale = baselineTransform.scale * blendedScale;
+		} else {
+			a_targetNode->local.scale *= blendedScale;
+		}
+	} else if (useBaseline && baselineTransform.captured) {
+		// No scale offset, restore baseline scale
+		a_targetNode->local.scale = baselineTransform.scale;
 	}
+	// When not using baseline and no scale offset, leave scale unchanged
 	
-	// Update the scene graph
-	RE::NiUpdateData updateData;
+	// Use selective transform propagation to preserve spell/particle effects
+	// This recursively updates world transforms while skipping effect containers
+	RE::NiUpdateData updateData{};
 	updateData.flags = RE::NiUpdateData::Flag::kDirty;
-	fpNode->Update(updateData);
+	
+	// Recursive propagation function that skips effect containers
+	std::function<void(RE::NiAVObject*)> propagateTransforms = [&](RE::NiAVObject* obj) {
+		if (!obj) return;
+		
+		// Update this object's world transform (works for nodes AND geometry)
+		obj->UpdateWorldData(&updateData);
+		
+		// Only nodes have children - geometry objects don't
+		auto* node = obj->AsNode();
+		if (!node) return;
+		
+		auto& children = node->GetChildren();
+		for (std::uint16_t i = 0; i < children.capacity(); ++i) {
+			auto& child = children[i];
+			if (!child) continue;
+			
+			std::string_view name = child->name.c_str();
+			
+			// Only skip ACTUAL effect containers, not skeleton bones!
+			// "NPC R MagicNode [RMag]" is a BONE (attachment point) - DO NOT skip
+			// "MagicEffectsNode" is the ACTUAL spell effects container - skip this
+			bool isEffectContainer = (name == "MagicEffectsNode") ||             // Spell effects container (exact match)
+			                         (name.find("Particle") != std::string_view::npos) ||  // Particle systems
+			                         (name.find("-Emitter") != std::string_view::npos);    // Particle emitters
+			
+			if (isEffectContainer) continue;  // Let game handle these
+			
+			// Update all other objects (bones, weapons, shields, geometry, etc.)
+			propagateTransforms(child.get());
+		}
+	};
+	
+	// Start propagation from the target node (spine)
+	propagateTransforms(a_targetNode);
 }
 
 void WeaponAdjustManager::ApplyCachedTransform()
@@ -2481,35 +2980,13 @@ void WeaponAdjustManager::ApplyCachedTransform()
 	}
 	
 	auto* fpNode = cachedFPNode;  // Use cached FP node for scene graph update
-	
-	float blend = lastAppliedTransform.combinedBlend;
-	
-	// Apply cached position offset
-	targetNode->local.translate.x += lastAppliedTransform.posX * blend;
-	targetNode->local.translate.y += lastAppliedTransform.posY * blend;
-	targetNode->local.translate.z += lastAppliedTransform.posZ * blend;
-	
-	// Apply cached rotation offset if any
-	if (std::abs(lastAppliedTransform.rotX) > 0.001f || 
-	    std::abs(lastAppliedTransform.rotY) > 0.001f || 
-	    std::abs(lastAppliedTransform.rotZ) > 0.001f) {
-		float blendedRotX = lastAppliedTransform.rotX * blend;
-		float blendedRotY = lastAppliedTransform.rotY * blend;
-		float blendedRotZ = lastAppliedTransform.rotZ * blend;
-		RE::NiMatrix3 rotMatrix = EulerToMatrix(blendedRotX, blendedRotY, blendedRotZ);
-		targetNode->local.rotate = targetNode->local.rotate * rotMatrix;
+	if (!fpNode) {
+		return;
 	}
 	
-	// Apply cached scale if different from 1.0
-	if (std::abs(lastAppliedTransform.scale - 1.0f) > 0.001f) {
-		float blendedScale = 1.0f + (lastAppliedTransform.scale - 1.0f) * blend;
-		targetNode->local.scale *= blendedScale;
-	}
-	
-	// Update the scene graph
-	RE::NiUpdateData updateData;
-	updateData.flags = RE::NiUpdateData::Flag::kDirty;
-	fpNode->Update(updateData);
+	// Use the same selective propagation as ApplyDeferredTransform
+	// This ensures consistent behavior and spell/particle effect preservation
+	ApplyTransformWithSelectivePropagation(targetNode, fpNode);
 }
 
 WeaponAdjustManager::EquippedWeaponInfo WeaponAdjustManager::GetEquippedWeaponInfo() const
@@ -2550,16 +3027,20 @@ WeaponAdjustManager::EquippedWeaponInfo WeaponAdjustManager::GetEquippedWeaponIn
 				
 				// Check for custom weapon type mappings (sorted by specificity - most keywords first)
 				// Priority: Specific weapon > Custom type > Standard type
-				auto* settings = Settings::GetSingleton();
+				// PERFORMANCE: Debug logging moved outside hot loop
+				bool matchFound = false;
 				for (const auto& mapping : customWeaponMappings) {
 					if (mapping.Matches(weapon)) {
 						info.customTypeName = mapping.displayName;
-						if (settings->debugLogging) {
-							logger::info("Weapon '{}' matched custom type '{}'", info.displayName, mapping.displayName);
-						}
+						matchFound = true;
+						FPWA_DEBUG_LOG("Weapon '{}' matched custom type '{}'", info.displayName, mapping.displayName);
 						break;  // First match wins (most specific due to sorting)
-					} else if (settings->debugLogging) {
-						// Log why it didn't match
+					}
+				}
+				
+				// Debug logging for failed matches (only if enabled, outside hot loop)
+				if (auto* settings = Settings::GetSingleton(); settings->debugLogging && !matchFound) {
+					for (const auto& mapping : customWeaponMappings) {
 						for (auto* keyword : mapping.keywords) {
 							if (keyword && !weapon->HasKeyword(keyword)) {
 								logger::debug("  Mapping '{}' failed: weapon missing keyword '{}'", 
@@ -2587,7 +3068,7 @@ WeaponAdjustManager::EquippedWeaponInfo WeaponAdjustManager::GetEquippedWeaponIn
 	return info;
 }
 
-WeaponOffset& WeaponAdjustManager::GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_stance, OffsetVariant a_variant)
+WeaponOffset& WeaponAdjustManager::GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_stance, OffsetVariant a_variant, bool a_forEditing)
 {
 	std::shared_lock lock(offsetMutex);
 	StanceOffsetKey key{ a_type, a_stance, a_variant };
@@ -2596,8 +3077,9 @@ WeaponOffset& WeaponAdjustManager::GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, S
 		return it->second;
 	}
 	
-	// If stance-specific offset doesn't exist, try neutral stance (with same variant)
-	if (a_stance != Stance::Neutral) {
+	// If stance-specific offset doesn't exist and we're NOT in editing mode, 
+	// fall back to neutral stance (with same variant)
+	if (!a_forEditing && a_stance != Stance::Neutral) {
 		StanceOffsetKey neutralKey{ a_type, Stance::Neutral, a_variant };
 		it = weaponTypeOffsets.find(neutralKey);
 		if (it != weaponTypeOffsets.end()) {
@@ -2605,7 +3087,7 @@ WeaponOffset& WeaponAdjustManager::GetWeaponTypeOffset(RE::WEAPON_TYPE a_type, S
 		}
 	}
 	
-	// Create and return a new empty offset
+	// Create and return a new empty offset for this specific stance
 	lock.unlock();
 	std::unique_lock writeLock(offsetMutex);
 	return weaponTypeOffsets[key];
@@ -2628,7 +3110,7 @@ bool WeaponAdjustManager::HasWeaponTypeOffset(RE::WEAPON_TYPE a_type, Stance a_s
 }
 
 // Custom weapon type offset functions
-WeaponOffset& WeaponAdjustManager::GetCustomWeaponTypeOffset(const std::string& a_customTypeName, Stance a_stance, OffsetVariant a_variant)
+WeaponOffset& WeaponAdjustManager::GetCustomWeaponTypeOffset(const std::string& a_customTypeName, Stance a_stance, OffsetVariant a_variant, bool a_forEditing)
 {
 	std::shared_lock lock(offsetMutex);
 	CustomWeaponTypeOffsetKey key{ a_customTypeName, a_stance, a_variant };
@@ -2637,8 +3119,9 @@ WeaponOffset& WeaponAdjustManager::GetCustomWeaponTypeOffset(const std::string& 
 		return it->second;
 	}
 	
-	// If stance-specific offset doesn't exist, try neutral stance (with same variant)
-	if (a_stance != Stance::Neutral) {
+	// If stance-specific offset doesn't exist and we're NOT in editing mode, 
+	// fall back to neutral stance (with same variant)
+	if (!a_forEditing && a_stance != Stance::Neutral) {
 		CustomWeaponTypeOffsetKey neutralKey{ a_customTypeName, Stance::Neutral, a_variant };
 		it = customWeaponTypeOffsets.find(neutralKey);
 		if (it != customWeaponTypeOffsets.end()) {
@@ -2646,7 +3129,7 @@ WeaponOffset& WeaponAdjustManager::GetCustomWeaponTypeOffset(const std::string& 
 		}
 	}
 	
-	// Create and return a new empty offset
+	// Create and return a new empty offset for this specific stance
 	lock.unlock();
 	std::unique_lock writeLock(offsetMutex);
 	return customWeaponTypeOffsets[key];
