@@ -14,7 +14,7 @@ if (-not $env:VCPKG_ROOT) {
 }
 
 if (-not $env:VCToolsVersion) {
-    $env:VCToolsVersion = "14.41.34120"
+    $env:VCToolsVersion = "14.44.35207"
 }
 
 # Add CMake to PATH if not present

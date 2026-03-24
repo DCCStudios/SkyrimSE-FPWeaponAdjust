@@ -640,6 +640,16 @@ private:
 	float lastAnimEventTime{ 0.0f };
 	float currentGameTime{ 0.0f };
 	bool animEventsRegistered{ false };
+	bool inputEventsRegistered{ false };
+	
+	// Health check: detect silent sink invalidation and force re-registration.
+	// The engine can rebuild the animation graph (cell transitions, mod interactions, etc.)
+	// which silently removes our event sink without notifying us.
+	float lastAnimEventReceivedTime{ 0.0f };     // Game time of last received event
+	float timeSinceLastEventCheck{ 0.0f };        // Accumulator for health check interval
+	static constexpr float ANIM_EVENT_HEALTH_CHECK_INTERVAL = 5.0f;  // Check every 5 seconds
+	static constexpr float ANIM_EVENT_STALE_THRESHOLD = 10.0f;       // No events for 10s = stale
+	void ForceReRegisterAnimationEvents();
 	
 	// Recent events buffer for overlay display
 	std::deque<RecentAnimEvent> recentEvents;

@@ -1,6 +1,7 @@
 #include "Hooks.h"
 #include "WeaponAdjust.h"
 #include "Settings.h"
+#include "Menu.h"
 
 namespace Hooks
 {
@@ -25,27 +26,30 @@ namespace Hooks
 			// Check if game is paused (console, menus, etc.)
 			auto* ui = RE::UI::GetSingleton();
 			bool isPaused = ui && (ui->GameIsPaused() || ui->numPausesGame > 0);
+			bool skseMenuOpen = Menu::IsSKSEMenuFrameworkMenuOpen();
 			
 			// Track pause state to reset timing on resume
 			static bool wasPaused = false;
 			static auto lastUpdateTime = std::chrono::steady_clock::now();
 			
-			if (isPaused) {
-				// When paused, calculate offsets but with zero delta
-				// The actual transform application happens in UpdateFirstPersonHook
+			if (isPaused && !skseMenuOpen) {
+				// When paused (and SKSE Menu Framework is NOT open), freeze with zero delta.
+				// When SKSE Menu Framework IS open, fall through to normal calculation
+				// so live slider updates are reflected immediately.
 				wasPaused = true;
 				WeaponAdjustManager::GetSingleton()->CalculateOffsets(0.0f);
 				return;
 			}
 			
 			// If we just resumed from pause, reset timing to avoid delta spike
-			if (wasPaused) {
+			if (wasPaused && !isPaused) {
 				lastUpdateTime = std::chrono::steady_clock::now();
 				wasPaused = false;
-				// Calculate with zero delta for this frame to stabilize
 				WeaponAdjustManager::GetSingleton()->CalculateOffsets(0.0f);
 				return;
 			}
+			
+			wasPaused = isPaused;
 			
 			// Calculate delta time
 			auto currentTime = std::chrono::steady_clock::now();

@@ -664,6 +664,8 @@ RE::BSEventNotifyControl WeaponAdjustManager::ProcessEvent(const RE::BSAnimation
 		return RE::BSEventNotifyControl::kContinue;
 	}
 	
+	lastAnimEventReceivedTime = currentGameTime;
+	
 	auto* settings = Settings::GetSingleton();
 	
 	// Store event for overlay display (regardless of debug logging)
@@ -747,25 +749,42 @@ void WeaponAdjustManager::RegisterAnimationEvents()
 		return;
 	}
 	
-	// Check if player has valid 3D/animation graph
 	auto* player3D = player->Get3D(false);
 	if (!player3D) {
 		logger::warn("RegisterAnimationEvents: Player 3D not available yet");
 		return;
 	}
 	
-	// Register as animation event sink for the player
 	bool success = player->AddAnimationGraphEventSink(this);
-	animEventsRegistered = true;
-	
-	logger::info("Registered for player animation events (success={})", success);
-	
-	// Register for input events (to detect activate key for GPMA event listening)
-	auto* inputDeviceManager = RE::BSInputDeviceManager::GetSingleton();
-	if (inputDeviceManager) {
-		inputDeviceManager->AddEventSink(this);
-		logger::info("Registered for input events (GPMA bOffsetGPMA variable polling)");
+	if (success) {
+		animEventsRegistered = true;
+		lastAnimEventReceivedTime = currentGameTime;
+		timeSinceLastEventCheck = 0.0f;
+		logger::info("Registered for player animation events");
+	} else {
+		logger::warn("AddAnimationGraphEventSink returned false - will retry next frame");
 	}
+	
+	if (!inputEventsRegistered) {
+		auto* inputDeviceManager = RE::BSInputDeviceManager::GetSingleton();
+		if (inputDeviceManager) {
+			inputDeviceManager->AddEventSink(this);
+			inputEventsRegistered = true;
+		}
+	}
+}
+
+void WeaponAdjustManager::ForceReRegisterAnimationEvents()
+{
+	if (animEventsRegistered) {
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		if (player) {
+			player->RemoveAnimationGraphEventSink(this);
+		}
+	}
+	animEventsRegistered = false;
+	logger::info("Forced animation event re-registration (sink may have been invalidated)");
+	RegisterAnimationEvents();
 }
 
 const char* WeaponAdjustManager::GetWeaponTypeName(RE::WEAPON_TYPE a_type)
@@ -1114,20 +1133,20 @@ void WeaponAdjustManager::OnSaveLoaded()
 	logger::info("Save loaded - initializing stance mod detection");
 	saveLoaded = true;
 	
-	// Reset stances state to force re-initialization with the new save
 	stancesInitialized = false;
 	
-	// Reset Stances NG magic effects
 	stanceHighEffect = nullptr;
 	stanceMidEffect = nullptr;
 	stanceLowEffect = nullptr;
 	
-	// Reset Dynamic Weapon Movesets perks
 	dwmHighPerk = nullptr;
 	dwmMidPerk = nullptr;
 	dwmLowPerk = nullptr;
 	
-	// Now initialize stance mods (will succeed now that saveLoaded is true)
+	// The animation graph is rebuilt on save load, invalidating our event sink.
+	// Force re-registration so we don't silently lose animation events.
+	ForceReRegisterAnimationEvents();
+	
 	InitStancesNG();
 }
 
@@ -1170,10 +1189,16 @@ RE::NiNode* WeaponAdjustManager::GetCachedSpineNode()
 		return nullptr;
 	}
 	
-	// If FP node changed, invalidate spine cache
+	// If FP node changed, the skeleton was rebuilt (e.g., cell transition, race change).
+	// Invalidate caches and force animation event re-registration since the engine
+	// may have dropped our event sink along with the old animation graph.
 	if (fpNode != cachedFPNode) {
 		cachedFPNode = fpNode;
 		cachedSpineNode = nullptr;
+		if (animEventsRegistered) {
+			logger::info("First-person node changed - forcing animation event re-registration");
+			ForceReRegisterAnimationEvents();
+		}
 	}
 	
 	// If we have a cached spine node, validate it's still in the hierarchy
@@ -2360,6 +2385,22 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 		RegisterAnimationEvents();
 	}
 	
+	// Periodic health check: detect if our animation event sink was silently invalidated.
+	// During active gameplay the engine fires animation events constantly (idle, movement, etc.).
+	// If we stop receiving them for ANIM_EVENT_STALE_THRESHOLD seconds, something is wrong.
+	if (animEventsRegistered && !isPaused && effectiveDelta > 0.0f) {
+		timeSinceLastEventCheck += effectiveDelta;
+		if (timeSinceLastEventCheck >= ANIM_EVENT_HEALTH_CHECK_INTERVAL) {
+			timeSinceLastEventCheck = 0.0f;
+			float timeSinceLastEvent = currentGameTime - lastAnimEventReceivedTime;
+			if (timeSinceLastEvent > ANIM_EVENT_STALE_THRESHOLD) {
+				logger::warn("No animation events received for {:.1f}s - sink likely invalidated, forcing re-registration",
+					timeSinceLastEvent);
+				ForceReRegisterAnimationEvents();
+			}
+		}
+	}
+	
 	// Only apply in first person
 	auto* camera = RE::PlayerCamera::GetSingleton();
 	if (!camera || !camera->IsInFirstPerson()) {
@@ -2783,9 +2824,18 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	lastAppliedTransform.combinedBlend = combinedBlend;
 	lastAppliedTransform.valid = true;
 	
-	// NOTE: Skeleton modification is now done in ApplyDeferredTransform()
+	// NOTE: Skeleton modification is normally done in ApplyDeferredTransform()
 	// which is called from the UpdateFirstPerson hook AFTER game animations run.
 	// This is required for frame generation compatibility.
+	//
+	// EXCEPTION: When SKSE Menu Framework is open, the player animation is frozen and
+	// Hook 2 (UpdateFirstPersonHook) may not fire. Apply the transform directly here
+	// so live slider updates are visible while the menu is open.
+	// This is safe even if Hook 2 DOES fire: both use the same preserved baseline
+	// with absolute positioning, so the result is identical (no double offset).
+	if (skseMenuOpen && lastAppliedTransform.valid) {
+		ApplyCachedTransform();
+	}
 }
 
 void WeaponAdjustManager::CalculateOffsets(float a_delta)
@@ -2810,21 +2860,31 @@ void WeaponAdjustManager::ApplyDeferredTransform()
 	auto* ui = RE::UI::GetSingleton();
 	bool isPaused = ui && (ui->GameIsPaused() || ui->numPausesGame > 0);
 	
-	// Check if SKSE Menu Framework menu is open
-	// When open, we want to disable absolute positioning so offset changes are reflected in real-time
+	// Always use baseline (absolute) transforms: pos = baseline + offset * blend
+	// This is self-correcting (no accumulation) and supports live slider updates
+	// because changing offset immediately produces a different result against the baseline.
 	bool skseMenuOpen = Menu::IsSKSEMenuFrameworkMenuOpen();
-	skipBaselineCapture = skseMenuOpen;
+	skipBaselineCapture = false;
 	
-	// When SKSE Menu Framework is open, force recalculation with current settings
-	// This is needed because MainUpdateHook might not run when paused, so we recalculate here
-	if (skseMenuOpen) {
-		// Force recalculation with zero delta (paused state)
-		ApplyOffsets(0.0f);
-		// Invalidate baseline to force additive transforms for live preview
+	// Only invalidate baseline when game is actively running AND the menu is closed
+	// (animations reset skeleton each frame in that state).
+	// During pause OR when SKSE Menu Framework is open (which freezes player animation),
+	// preserve the baseline from the last clean frame for stable absolute positioning.
+	// Slider changes are still reflected live because absolute positioning computes
+	// baseline + current_offset * blend, so any offset change produces a new result.
+	if (!isPaused && !skseMenuOpen) {
 		InvalidateBaselineTransform();
-	} else if (!isPaused) {
-		// When NOT paused (and menu not open), invalidate baseline normally
-		InvalidateBaselineTransform();
+	}
+	
+	// When paused AND menu is open, force recalculation so slider changes update the cached
+	// transform, but do NOT invalidate baseline (preserve the clean pre-pause reference frame).
+	if (skseMenuOpen && isPaused) {
+		static bool recalculatingForMenu = false;
+		if (!recalculatingForMenu) {
+			recalculatingForMenu = true;
+			ApplyOffsets(0.0f);
+			recalculatingForMenu = false;
+		}
 	}
 	
 	// Only apply if we have a valid cached transform
