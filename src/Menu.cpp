@@ -683,6 +683,66 @@ namespace Menu
 		
 		ImGui::Separator();
 		
+		// Paraglider settings (Loki's Skyrim Paraglider mod)
+		if (ImGui::TreeNode("Paraglider Blending")) {
+			ImGui::TextDisabled("Blends out offsets while paragliding (Loki's Paraglider mod)");
+			
+			changed |= ImGui::SliderFloat("Blend Out Speed##ParaIn", &blend.paraglideBlendInSpeed, 0.5f, 20.0f, "%.1f");
+			if (ImGui::IsItemHovered()) {
+				ImGui::SetTooltip("Speed to blend OUT offsets when paragliding starts");
+			}
+			
+			changed |= ImGui::SliderFloat("Blend In Speed##ParaOut", &blend.paraglideBlendOutSpeed, 0.5f, 20.0f, "%.1f");
+			if (ImGui::IsItemHovered()) {
+				ImGui::SetTooltip("Speed to blend IN offsets when landing");
+			}
+			
+			if (ImGui::BeginCombo("Curve##ParaType", GetBlendTypeName(blend.paraglideBlendType))) {
+				for (int i = 0; i <= static_cast<int>(BlendType::Elastic); ++i) {
+					BlendType type = static_cast<BlendType>(i);
+					if (ImGui::Selectable(GetBlendTypeName(type), blend.paraglideBlendType == type)) {
+						blend.paraglideBlendType = type;
+						changed = true;
+					}
+				}
+				ImGui::EndCombo();
+			}
+			
+			ImGui::TreePop();
+		}
+		
+		ImGui::Separator();
+		
+		// Weapon Inspect settings (1st Person Weapon Check mod)
+		if (ImGui::TreeNode("Weapon Inspect Blending")) {
+			ImGui::TextDisabled("Blends out offsets during weapon inspection (Weapon Check mod)");
+			
+			changed |= ImGui::SliderFloat("Blend Out Speed##InspectIn", &blend.weaponInspectBlendInSpeed, 0.5f, 20.0f, "%.1f");
+			if (ImGui::IsItemHovered()) {
+				ImGui::SetTooltip("Speed to blend OUT offsets when weapon inspection starts");
+			}
+			
+			changed |= ImGui::SliderFloat("Blend In Speed##InspectOut", &blend.weaponInspectBlendOutSpeed, 0.5f, 20.0f, "%.1f");
+			if (ImGui::IsItemHovered()) {
+				ImGui::SetTooltip("Speed to blend IN offsets when weapon inspection ends");
+			}
+			
+			if (ImGui::BeginCombo("Curve##InspectType", GetBlendTypeName(blend.weaponInspectBlendType))) {
+				for (int i = 0; i <= static_cast<int>(BlendType::Elastic); ++i) {
+					BlendType type = static_cast<BlendType>(i);
+					if (ImGui::Selectable(GetBlendTypeName(type), blend.weaponInspectBlendType == type)) {
+						blend.weaponInspectBlendType = type;
+						changed = true;
+					}
+				}
+				ImGui::EndCombo();
+			}
+			
+			ImGui::TreePop();
+		}
+		
+		ImGui::Separator();
+		
 		// Animation blend settings
 		if (ImGui::TreeNode("Animation Blending (Scripted/Idle)")) {
 			changed |= ImGui::SliderFloat("Blend In##AnimIn", &blend.animationBlendInSpeed, 0.1f, 50.0f, "%.1f");
@@ -1012,6 +1072,24 @@ namespace Menu
 		if (manager->IsInAnimation()) {
 			ImGui::SameLine();
 			ImGui::TextColored(ImVec4(1.0f, 1.0f, 0.4f, 1.0f), "(in animation)");
+		}
+		
+		float paraBlend = manager->GetCurrentParaglideBlendFactor();
+		if (paraBlend > 0.001f || manager->IsParagliding()) {
+			ImGui::Text("Paraglide Blend: %.2f", paraBlend);
+			if (manager->IsParagliding()) {
+				ImGui::SameLine();
+				ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "(paragliding)");
+			}
+		}
+		
+		float inspectBlend = manager->GetCurrentWeaponInspectBlendFactor();
+		if (inspectBlend > 0.001f || manager->IsWeaponInspecting()) {
+			ImGui::Text("Weapon Inspect Blend: %.2f", inspectBlend);
+			if (manager->IsWeaponInspecting()) {
+				ImGui::SameLine();
+				ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.4f, 1.0f), "(inspecting)");
+			}
 		}
 		
 		float combined = manager->GetCurrentBlendFactor();

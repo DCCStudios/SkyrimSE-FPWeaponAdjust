@@ -58,6 +58,12 @@ void to_json(json& j, const BlendSettings& b)
 		{"gpmaBlendInSpeed", b.gpmaBlendInSpeed},
 		{"gpmaBlendOutSpeed", b.gpmaBlendOutSpeed},
 		{"gpmaBlendType", static_cast<int>(b.gpmaBlendType)},
+		{"paraglideBlendInSpeed", b.paraglideBlendInSpeed},
+		{"paraglideBlendOutSpeed", b.paraglideBlendOutSpeed},
+		{"paraglideBlendType", static_cast<int>(b.paraglideBlendType)},
+		{"weaponInspectBlendInSpeed", b.weaponInspectBlendInSpeed},
+		{"weaponInspectBlendOutSpeed", b.weaponInspectBlendOutSpeed},
+		{"weaponInspectBlendType", static_cast<int>(b.weaponInspectBlendType)},
 		{"stanceBlendSpeed", b.stanceBlendSpeed},
 		{"stanceBlendType", static_cast<int>(b.stanceBlendType)},
 		// Per-weapon action blend toggles
@@ -82,6 +88,12 @@ bool BlendSettingsNeedsMigration(const json& j)
 	
 	// GPMA blend settings
 	if (!j.contains("gpmaBlendInSpeed") || !j.contains("gpmaBlendOutSpeed") || !j.contains("gpmaBlendType")) return true;
+	
+	// Paraglider blend settings
+	if (!j.contains("paraglideBlendInSpeed") || !j.contains("paraglideBlendOutSpeed") || !j.contains("paraglideBlendType")) return true;
+	
+	// Weapon inspect blend settings
+	if (!j.contains("weaponInspectBlendInSpeed") || !j.contains("weaponInspectBlendOutSpeed") || !j.contains("weaponInspectBlendType")) return true;
 	
 	// Per-weapon action blend toggles
 	if (!j.contains("blendDuringAttack") || !j.contains("blendDuringBowDraw") || 
@@ -189,6 +201,16 @@ void from_json(const json& j, BlendSettings& b)
 	if (j.contains("gpmaBlendInSpeed")) j.at("gpmaBlendInSpeed").get_to(b.gpmaBlendInSpeed);
 	if (j.contains("gpmaBlendOutSpeed")) j.at("gpmaBlendOutSpeed").get_to(b.gpmaBlendOutSpeed);
 	if (j.contains("gpmaBlendType")) b.gpmaBlendType = static_cast<BlendType>(j.at("gpmaBlendType").get<int>());
+	
+	// Paraglider settings
+	if (j.contains("paraglideBlendInSpeed")) j.at("paraglideBlendInSpeed").get_to(b.paraglideBlendInSpeed);
+	if (j.contains("paraglideBlendOutSpeed")) j.at("paraglideBlendOutSpeed").get_to(b.paraglideBlendOutSpeed);
+	if (j.contains("paraglideBlendType")) b.paraglideBlendType = static_cast<BlendType>(j.at("paraglideBlendType").get<int>());
+	
+	// Weapon inspect settings
+	if (j.contains("weaponInspectBlendInSpeed")) j.at("weaponInspectBlendInSpeed").get_to(b.weaponInspectBlendInSpeed);
+	if (j.contains("weaponInspectBlendOutSpeed")) j.at("weaponInspectBlendOutSpeed").get_to(b.weaponInspectBlendOutSpeed);
+	if (j.contains("weaponInspectBlendType")) b.weaponInspectBlendType = static_cast<BlendType>(j.at("weaponInspectBlendType").get<int>());
 	
 	// Stance settings
 	if (j.contains("stanceBlendSpeed")) j.at("stanceBlendSpeed").get_to(b.stanceBlendSpeed);

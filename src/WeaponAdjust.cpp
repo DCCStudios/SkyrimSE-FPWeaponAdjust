@@ -128,6 +128,10 @@ namespace AnimEvents
 		
 		// Action interrupt events
 		{ "InterruptCast", AnimEventType::InterruptCast },
+		
+		// Paraglider events (Loki's Skyrim Paraglider mod)
+		{ "StartPara", AnimEventType::StartPara },
+		{ "EndPara", AnimEventType::EndPara },
 	};
 	
 	static constexpr size_t g_numMappings = sizeof(g_eventMappings) / sizeof(g_eventMappings[0]);
@@ -604,6 +608,23 @@ void WeaponAdjustManager::OnAnimEvent(AnimEventType a_type)
 		FPWA_DEBUG_LOG("GPMA: OffsetGPMAStop event received");
 		break;
 		
+	// Paraglider events — supplementary to poll-based detection in UpdateParaglideBlend.
+	// Primary detection uses bParaGliding graph variable polling. These are kept as
+	// early triggers in case a behavior graph echoes them as BSAnimationGraphEvents.
+	case AnimEventType::StartPara:
+		paraglideActive = true;
+		paraglideBlendingBack = false;
+		FPWA_DEBUG_LOG("Paraglider: StartPara event received (early trigger) - blending out offsets");
+		break;
+		
+	case AnimEventType::EndPara:
+		if (paraglideActive) {
+			paraglideActive = false;
+			paraglideBlendingBack = true;
+			FPWA_DEBUG_LOG("Paraglider: EndPara event received - blending back in");
+		}
+		break;
+	
 	// InterruptCast - fires when an action is interrupted (e.g., attack canceled into block)
 	// This fires BEFORE the new action's start event, allowing us to prepare for clean transition
 	// NOTE: This ALSO fires during normal blocking (without canceling), so we need to check
@@ -1146,6 +1167,12 @@ void WeaponAdjustManager::OnSaveLoaded()
 	// The animation graph is rebuilt on save load, invalidating our event sink.
 	// Force re-registration so we don't silently lose animation events.
 	ForceReRegisterAnimationEvents();
+	
+	// Re-check for mod integrations on each game load (mod list may differ between saves)
+	weaponInspectLoaded = false;
+	weaponInspectGlobal = nullptr;
+	paraglideModChecked = false;
+	paraglideModDetected = false;
 	
 	InitStancesNG();
 }
@@ -2210,6 +2237,168 @@ void WeaponAdjustManager::UpdateGPMABlend(const BlendSettings& a_blend, float a_
 	}
 }
 
+void WeaponAdjustManager::LoadWeaponInspectGlobal()
+{
+	if (weaponInspectLoaded) return;
+	weaponInspectLoaded = true;
+	
+	auto* dataHandler = RE::TESDataHandler::GetSingleton();
+	if (!dataHandler) return;
+	
+	auto* form = dataHandler->LookupForm(0x801, "Weapon Check.esp");
+	if (form) {
+		weaponInspectGlobal = form->As<RE::TESGlobal>();
+		if (weaponInspectGlobal) {
+			logger::info("Loaded Weapon Check global (formID={:08X})", weaponInspectGlobal->formID);
+		}
+	}
+	
+	if (!weaponInspectGlobal) {
+		logger::info("Weapon Check.esp not found or global 0x801 not available - weapon inspect blending disabled");
+	}
+}
+
+void WeaponAdjustManager::UpdateParaglideBlend(const BlendSettings& a_blend, float a_delta)
+{
+	constexpr float MAX_DELTA_TIME = 0.05f;
+	float cappedDelta = std::min(a_delta, MAX_DELTA_TIME);
+	
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	if (!player) return;
+	
+	// One-time check: does the "bParaGliding" graph variable exist?
+	if (!paraglideModChecked) {
+		paraglideModChecked = true;
+		bool testVal = false;
+		paraglideModDetected = player->GetGraphVariableBool("bParaGliding"sv, testVal);
+		if (paraglideModDetected) {
+			logger::info("Paraglider mod detected (bParaGliding graph variable exists)");
+		} else {
+			logger::info("Paraglider mod not detected - paraglide blending disabled");
+		}
+	}
+	
+	if (!paraglideModDetected) return;
+	
+	// Only poll bParaGliding when the player is in the air (or currently paragliding
+	// and waiting for landing confirmation). On the ground with no active paraglide
+	// state, skip the graph variable read entirely.
+	bool needsPoll = paraglideActive;
+	if (!needsPoll) {
+		auto* charController = player->GetCharController();
+		needsPoll = charController &&
+			charController->context.currentState != RE::hkpCharacterStateType::kOnGround;
+	}
+	
+	if (needsPoll) {
+		bool isParagliding = false;
+		player->GetGraphVariableBool("bParaGliding"sv, isParagliding);
+		
+		if (isParagliding && !paraglideActive) {
+			paraglideActive = true;
+			paraglideBlendingBack = false;
+			FPWA_DEBUG_LOG("Paraglider: bParaGliding=true - blending out offsets");
+		} else if (!isParagliding && paraglideActive) {
+			paraglideActive = false;
+			paraglideBlendingBack = true;
+			FPWA_DEBUG_LOG("Paraglider: bParaGliding=false - blending back in");
+		}
+	}
+	
+	float targetProgress;
+	float blendSpeed;
+	if (paraglideActive) {
+		targetProgress = 1.0f;
+		blendSpeed = a_blend.paraglideBlendInSpeed;
+	} else if (paraglideBlendingBack) {
+		targetProgress = 0.0f;
+		blendSpeed = a_blend.paraglideBlendOutSpeed;
+	} else {
+		targetProgress = 0.0f;
+		blendSpeed = a_blend.paraglideBlendOutSpeed;
+	}
+	
+	float progressDelta = cappedDelta * blendSpeed;
+	
+	if (paraglideBlendProgress < targetProgress) {
+		paraglideBlendProgress = std::min(targetProgress, paraglideBlendProgress + progressDelta);
+	} else if (paraglideBlendProgress > targetProgress) {
+		paraglideBlendProgress = std::max(targetProgress, paraglideBlendProgress - progressDelta);
+	}
+	
+	paraglideBlendFactor = ApplyBlendCurve(paraglideBlendProgress, a_blend.paraglideBlendType);
+	
+	if (paraglideBlendingBack && paraglideBlendProgress <= 0.001f) {
+		paraglideBlendingBack = false;
+		paraglideBlendProgress = 0.0f;
+		paraglideBlendFactor = 0.0f;
+		FPWA_DEBUG_LOG("Paraglider blend-back complete");
+	}
+}
+
+void WeaponAdjustManager::UpdateWeaponInspectBlend(const BlendSettings& a_blend, float a_delta)
+{
+	constexpr float MAX_DELTA_TIME = 0.05f;
+	float cappedDelta = std::min(a_delta, MAX_DELTA_TIME);
+	
+	// One-time load attempt per game session (deferred so TESDataHandler is ready)
+	if (!weaponInspectLoaded) {
+		LoadWeaponInspectGlobal();
+	}
+	
+	// Mod not installed - nothing to do
+	if (!weaponInspectGlobal) {
+		return;
+	}
+	
+	// Only poll when the player is in first person (call site already guards this)
+	// and has any weapon/fists equipped (unarmed counts)
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	if (player) {
+		bool inspecting = (weaponInspectGlobal->value == 1.0f);
+		
+		if (inspecting && !weaponInspectActive) {
+			weaponInspectActive = true;
+			weaponInspectBlendingBack = false;
+			FPWA_DEBUG_LOG("Weapon Inspect: started (global=1) - blending out offsets");
+		} else if (!inspecting && weaponInspectActive) {
+			weaponInspectActive = false;
+			weaponInspectBlendingBack = true;
+			FPWA_DEBUG_LOG("Weapon Inspect: ended (global=0) - blending back in");
+		}
+	}
+	
+	float targetProgress;
+	float blendSpeed;
+	if (weaponInspectActive) {
+		targetProgress = 1.0f;
+		blendSpeed = a_blend.weaponInspectBlendInSpeed;
+	} else if (weaponInspectBlendingBack) {
+		targetProgress = 0.0f;
+		blendSpeed = a_blend.weaponInspectBlendOutSpeed;
+	} else {
+		targetProgress = 0.0f;
+		blendSpeed = a_blend.weaponInspectBlendOutSpeed;
+	}
+	
+	float progressDelta = cappedDelta * blendSpeed;
+	
+	if (weaponInspectBlendProgress < targetProgress) {
+		weaponInspectBlendProgress = std::min(targetProgress, weaponInspectBlendProgress + progressDelta);
+	} else if (weaponInspectBlendProgress > targetProgress) {
+		weaponInspectBlendProgress = std::max(targetProgress, weaponInspectBlendProgress - progressDelta);
+	}
+	
+	weaponInspectBlendFactor = ApplyBlendCurve(weaponInspectBlendProgress, a_blend.weaponInspectBlendType);
+	
+	if (weaponInspectBlendingBack && weaponInspectBlendProgress <= 0.001f) {
+		weaponInspectBlendingBack = false;
+		weaponInspectBlendProgress = 0.0f;
+		weaponInspectBlendFactor = 0.0f;
+		FPWA_DEBUG_LOG("Weapon Inspect blend-back complete");
+	}
+}
+
 void WeaponAdjustManager::UpdateStanceBlend(const BlendSettings& a_blend, float a_delta)
 {
 	auto* settings = Settings::GetSingleton();
@@ -2636,7 +2825,9 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	UpdateSneakBlend(player, blendSettings, effectiveDelta);
 	UpdateJumpBlend(player, blendSettings, effectiveDelta);
 	UpdateSprintBlend(player, blendSettings, effectiveDelta);
-	UpdateGPMABlend(blendSettings, effectiveDelta);  // GPMA interact animation blending
+	UpdateGPMABlend(blendSettings, effectiveDelta);
+	UpdateParaglideBlend(blendSettings, effectiveDelta);
+	UpdateWeaponInspectBlend(blendSettings, effectiveDelta);
 	UpdateStanceBlend(blendSettings, effectiveDelta);
 	if (!isPaused) {
 		UpdateAnimTimingOverlay();
@@ -2647,18 +2838,18 @@ void WeaponAdjustManager::ApplyOffsets(float a_delta)
 	// actionBlendFactor: 1 = normal, 0 = in action (min intensity)
 	// animationBlendFactor: 1 = normal, 0 = in animation (min intensity)
 	// gpmaBlendFactor: 0 = normal, 1 = blended out for GPMA animation
-	// Combined: multiply equip by action/animation factors, then reduce by GPMA factor
+	// paraglideBlendFactor: 0 = normal, 1 = blended out for paragliding
+	// weaponInspectBlendFactor: 0 = normal, 1 = blended out for weapon inspect
 	float baseBlend = equipBlendFactor * std::min(actionBlendFactor, animationBlendFactor);
-	float combinedBlend = baseBlend * (1.0f - gpmaBlendFactor);  // GPMA blends out the entire offset
+	float combinedBlend = baseBlend * (1.0f - gpmaBlendFactor) * (1.0f - paraglideBlendFactor) * (1.0f - weaponInspectBlendFactor);
 	
 	// Debug logging for blend factors
-	// Rate-limited blend factor logging
 	{
 		static float logTimer = 0.0f;
 		logTimer += a_delta;
-		if (logTimer > 1.0f) {  // Log every second
-			FPWA_DEBUG_LOG("Blend factors: equip={:.2f}, action={:.2f}, anim={:.2f}, gpma={:.2f}, sprint={:.2f}, combined={:.2f}",
-				equipBlendFactor, actionBlendFactor, animationBlendFactor, gpmaBlendFactor, sprintBlendFactor, combinedBlend);
+		if (logTimer > 1.0f) {
+			FPWA_DEBUG_LOG("Blend factors: equip={:.2f}, action={:.2f}, anim={:.2f}, gpma={:.2f}, para={:.2f}, inspect={:.2f}, sprint={:.2f}, combined={:.2f}",
+				equipBlendFactor, actionBlendFactor, animationBlendFactor, gpmaBlendFactor, paraglideBlendFactor, weaponInspectBlendFactor, sprintBlendFactor, combinedBlend);
 			FPWA_DEBUG_LOG("  sprintConfigured={}, sprintingForOffset={}, hasSprintOffset={}",
 				hasSprintOffsetConfigured, isSprintingForOffset, sprintOffset != nullptr);
 			logTimer = 0.0f;

@@ -224,6 +224,16 @@ struct BlendSettings
 	float gpmaBlendOutSpeed{ 4.0f };     // Speed to blend back in offsets when GPMA ends
 	BlendType gpmaBlendType{ BlendType::Sinusoidal };
 	
+	// Paraglider blend settings (Loki's Skyrim Paraglider mod)
+	float paraglideBlendInSpeed{ 12.0f };   // Speed to blend out offsets when paragliding starts (fast)
+	float paraglideBlendOutSpeed{ 5.0f };   // Speed to blend back in offsets when landing
+	BlendType paraglideBlendType{ BlendType::Sinusoidal };
+	
+	// Weapon inspect blend settings (1st Person Weapon Check mod)
+	float weaponInspectBlendInSpeed{ 6.0f };   // Speed to blend out offsets when inspect starts
+	float weaponInspectBlendOutSpeed{ 4.0f };  // Speed to blend back in offsets when inspect ends
+	BlendType weaponInspectBlendType{ BlendType::Sinusoidal };
+	
 	// Stance blend settings (transition between stance offsets)
 	float stanceBlendSpeed{ 4.0f };      // Speed to blend between stance offsets
 	BlendType stanceBlendType{ BlendType::Sinusoidal };

@@ -102,6 +102,10 @@ enum class AnimEventType : uint8_t
 	OffsetGPMA,         // OffsetGPMA - starts additive animation
 	OffsetGPMAStop,     // OffsetGPMAStop - stops additive animation
 	
+	// Paraglider events (Loki's Skyrim Paraglider mod)
+	StartPara,          // StartPara - paragliding begins
+	EndPara,            // EndPara - paragliding ends (landing)
+	
 	// Generic
 	IdleStop,           // When an idle animation ends
 	COUNT
@@ -353,6 +357,10 @@ public:
 	float GetCurrentSneakBlendFactor() const { return sneakBlendFactor; }
 	float GetCurrentJumpBlendFactor() const { return jumpBlendFactor; }
 	float GetCurrentSprintBlendFactor() const { return sprintBlendFactor; }
+	float GetCurrentParaglideBlendFactor() const { return paraglideBlendFactor; }
+	float GetCurrentWeaponInspectBlendFactor() const { return weaponInspectBlendFactor; }
+	bool IsParagliding() const { return paraglideActive; }
+	bool IsWeaponInspecting() const { return weaponInspectActive; }
 	
 	// Animation timing info struct (public for overlay access)
 	struct AnimTimingInfo {
@@ -674,6 +682,28 @@ private:
 	float gpmaPollTimer{ 0.0f };          // Timer for polling window
 	static constexpr float GPMA_POLL_WINDOW = 1.0f;   // Poll for bOffsetGPMA for 1s after activate
 	static constexpr float GPMA_POLL_INTERVAL = 0.05f; // Poll every 50ms
+	
+	// Paraglider blend state (Loki's Skyrim Paraglider mod)
+	// Detection: polls "bParaGliding" behavior graph bool variable, which is set by the
+	// paraglider behavior graph state machine when the player is actively paragliding.
+	bool paraglideActive{ false };         // True when paragliding
+	bool paraglideBlendingBack{ false };   // True when blending back in after landing
+	float paraglideBlendFactor{ 0.0f };    // 0 = full offset, 1 = blended out
+	float paraglideBlendProgress{ 0.0f };
+	bool paraglideModDetected{ false };    // Whether "bParaGliding" graph variable exists
+	bool paraglideModChecked{ false };     // One-time check per save load
+	void UpdateParaglideBlend(const BlendSettings& a_blend, float a_delta);
+	
+	// Weapon inspect blend state (1st Person Weapon Check mod)
+	// Tracks TESGlobal from Weapon Check.esp (formID 0x801): 1 = inspecting, 0 = not
+	RE::TESGlobal* weaponInspectGlobal{ nullptr };
+	bool weaponInspectLoaded{ false };     // Whether we attempted to load the global
+	bool weaponInspectActive{ false };     // True when weapon inspect animation is playing
+	bool weaponInspectBlendingBack{ false };
+	float weaponInspectBlendFactor{ 0.0f };
+	float weaponInspectBlendProgress{ 0.0f };
+	void UpdateWeaponInspectBlend(const BlendSettings& a_blend, float a_delta);
+	void LoadWeaponInspectGlobal();
 	
 	float attackEventStartTime{ 0.0f };   // When current attack started
 	float attackEventDuration{ 0.0f };    // Estimated attack duration
