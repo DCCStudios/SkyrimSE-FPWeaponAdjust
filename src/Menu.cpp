@@ -1778,7 +1778,7 @@ namespace Menu
 	{
 		auto* settings = Settings::GetSingleton();
 		auto* manager = WeaponAdjustManager::GetSingleton();
-		
+
 		// Check if either overlay should be visible
 		bool showEvents = settings->showAnimEventOverlay;
 		bool showTiming = settings->showAnimTimingOverlay;
